@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenericSide, ModuleId, PendingImage, ScenarioContext } from "../types/evidence";
 import {
   applyEvidenceArrangement,
+  insertHeaderOnly,
   convertExistingEvidence,
   insertEvidence,
   inferExistingHeaderModule,
@@ -10,6 +11,7 @@ import {
   resetEvidenceArrangement,
   subscribeWorkbookPictureActivated,
   subscribeWorksheetActivated,
+  watchPictureSelection,
   toLiteralCellFormula,
   updateScenarioStatus,
 } from "./excelService";
@@ -70,6 +72,7 @@ const createShape = (name: string, overrides: Partial<FakeShape> = {}): FakeShap
 };
 
 const createHost = () => {
+  const rowHeights = new Map<number, number>();
   const legacyShape = createShape("Picture 1", { left: 10, top: 100, width: 300, height: 400 });
   const items: FakeShape[] = [legacyShape];
   const statusRange = { values: [["ORIGINAL"]] };
@@ -162,6 +165,15 @@ const createHost = () => {
     getRange: vi.fn((address: string) => {
       if (address === "A:I") return { getUsedRangeOrNullObject: vi.fn(() => usedRange) };
       if (ranges[address]) return ranges[address];
+      const rowRange = /^([AF])(\d+):([DI])\2$/.exec(address);
+      if (rowRange) {
+        return sheet.getRangeByIndexes(
+          Number(rowRange[2]) - 1,
+          rowRange[1] === "F" ? 5 : 0,
+          1,
+          4,
+        );
+      }
       const match = /^([AF])(\d+)$/.exec(address);
       if (!match) return undefined;
       return getCell(Number(match[2]) - 1, match[1] === "F" ? 5 : 0);
@@ -187,6 +199,12 @@ const createHost = () => {
           }
         }),
         unmerge: vi.fn(),
+        getRowProperties: vi.fn(() => ({
+          value: Array.from({ length: rowCount }, (_, offset) => ({
+            rowHidden: false,
+            format: { rowHeight: rowHeights.get(rowIndex + offset) ?? 15 },
+          })),
+        })),
       };
       Object.defineProperties(composite, {
         values: {
@@ -224,7 +242,7 @@ const createHost = () => {
   };
   vi.stubGlobal("Office", {});
   vi.stubGlobal("Excel", { run: (callback: (value: typeof context) => unknown) => callback(context) });
-  return { items, legacyShape, statusRange, semanticStatusRange, headingCells, addTextBox: shapes.addTextBox, sheet, usedRange, settingsValues };
+  return { items, legacyShape, statusRange, semanticStatusRange, headingCells, addTextBox: shapes.addTextBox, sheet, usedRange, settingsValues, rowHeights };
 };
 
 describe("Excel evidence service", () => {
@@ -300,7 +318,7 @@ describe("Excel evidence service", () => {
       expect(shape).toMatchObject(original[index]);
       expect(shape.delete).not.toHaveBeenCalled();
       expect(JSON.parse(shape.altTextDescription ?? "{}")).toMatchObject({
-        version: 5,
+        version: 6,
         testTypeId: "SOA",
         sourceShapeId: original[index].id,
         heading: {
@@ -319,7 +337,9 @@ describe("Excel evidence service", () => {
       .resolves.toBe("EV__TS4_1_1__PDF_PAPER__002");
     expect(second.delete).toHaveBeenCalledOnce();
     expect(first.delete).not.toHaveBeenCalled();
-    expect(first.top).toBe(original[0].top);
+    // Remaining converted picture snaps directly under its adopted header row (A5 -> row 6).
+    expect(first.top).toBe(75);
+    expect(first.width).toBe(original[0].width);
     expect(headerCell.values).toEqual([["PDF"]]);
     expect(headerCell.clear).not.toHaveBeenCalled();
   });
@@ -363,8 +383,106 @@ describe("Excel evidence service", () => {
     expect(host.legacyShape.altTextDescription).toBeUndefined();
   });
 
+  it("converts MCD pictures without creating or owning a worksheet header", async () => {
+    const host = createHost();
+    const source = host.legacyShape;
+    const originalGeometry = {
+      left: source.left,
+      top: source.top,
+      width: source.width,
+      height: source.height,
+    };
+
+    const result = await convertExistingEvidence({
+      scenario,
+      testTypeId: "SOA",
+      moduleId: "MCD",
+      pictures: [{
+        worksheetId: "sheet-1",
+        shapeId: source.id,
+        name: source.name,
+        ...originalGeometry,
+        side: "left",
+      }],
+    });
+
+    expect(result.preservedInPlace).toBe(1);
+    expect(source).toMatchObject(originalGeometry);
+    expect(source.delete).not.toHaveBeenCalled();
+    expect(JSON.parse(source.altTextDescription ?? "{}")).toMatchObject({
+      version: 6,
+      testTypeId: "SOA",
+      conversionKind: "headerless",
+      sourceShapeId: "Picture 1",
+    });
+    expect(JSON.parse(source.altTextDescription ?? "{}").heading).toBeUndefined();
+    expect([...host.headingCells.values()].every((cell) => cell.values[0][0] === "")).toBe(true);
+
+    await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "INVOICING", image, caption: "" });
+    const arrangement = await readEvidenceArrangement(scenario, "SOA");
+    const mcd = arrangement.groups.find((group) => group.label === "MCD")!;
+    const invoicing = arrangement.groups.find((group) => group.label === "Invoicing")!;
+    await applyEvidenceArrangement(scenario, "SOA", [invoicing.key, mcd.key]);
+
+    const arrangedMetadata = JSON.parse(source.altTextDescription ?? "{}");
+    expect(arrangedMetadata.conversionKind).toBe("headerless");
+    expect(arrangedMetadata.heading).toBeUndefined();
+    expect([...host.headingCells.values()].some((cell) => cell.values[0][0] === "MCD / Generated Reprint"))
+      .toBe(false);
+  });
+
+  it("arranges converted headed evidence and moves its owned header", async () => {
+    const host = createHost();
+    const headerCell = host.sheet.getRangeByIndexes(4, 0) as ReturnType<typeof host.sheet.getRangeByIndexes> & {
+      values: string[][];
+    };
+    headerCell.values = [["PDF"]];
+    await convertExistingEvidence({
+      scenario,
+      testTypeId: "SOA",
+      moduleId: "PDF_PAPER",
+      header: {
+        worksheetId: "sheet-1",
+        worksheetName: scenario.worksheetName,
+        address: "TS4.1.1!A5:D5",
+        rowIndex: 4,
+        columnIndex: 0,
+        columnCount: 4,
+        text: "PDF",
+        top: 60,
+        height: 15,
+      },
+      pictures: [{
+        worksheetId: "sheet-1",
+        shapeId: host.legacyShape.id,
+        name: host.legacyShape.name,
+        left: host.legacyShape.left,
+        top: host.legacyShape.top,
+        width: host.legacyShape.width,
+        height: host.legacyShape.height,
+        side: "left",
+      }],
+    });
+    await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "INVOICING", image, caption: "" });
+    const arrangement = await readEvidenceArrangement(scenario, "SOA");
+    const converted = arrangement.groups.find((group) => group.label === "PDF")!;
+    const invoicing = arrangement.groups.find((group) => group.label === "Invoicing")!;
+
+    expect(converted.converted).toBe(true);
+    await applyEvidenceArrangement(scenario, "SOA", [invoicing.key, converted.key]);
+
+    const convertedShape = host.items.find((shape) => shape.name.includes("PDF_PAPER"))!;
+    const metadata = JSON.parse(convertedShape.altTextDescription ?? "{}");
+    expect(metadata.conversionId).toMatch(/^conversion:/);
+    expect(metadata.heading.origin).toBe("adopted");
+    expect(metadata.heading.address).not.toBe("A5");
+    expect(headerCell.values).toEqual([["Invoicing"]]);
+    expect([...host.headingCells.values()].filter((cell) => cell.values[0][0] === "PDF")).toHaveLength(1);
+  });
+
   it("adopts an existing worksheet header for the next inserted picture", async () => {
     const host = createHost();
+    host.legacyShape.left = 900;
     const source = host.sheet.getRangeByIndexes(20, 0) as ReturnType<typeof host.sheet.getRangeByIndexes> & {
       values: string[][];
       text?: string[][];
@@ -498,7 +616,7 @@ describe("Excel evidence service", () => {
     const inserted = host.items.find((shape) => shape.name === name)!;
     expect(inserted).toMatchObject({ left: 0, width: 400, height: 500, lockAspectRatio: true });
     expect(JSON.parse(inserted.altTextDescription ?? "{}")).toMatchObject({
-      version: 5,
+      version: 6,
       testTypeId: "SOA",
       side: "left",
     });
@@ -698,7 +816,7 @@ describe("Excel evidence service", () => {
     });
 
     expect(JSON.parse(legacyManaged.altTextDescription ?? "{}")).toMatchObject({
-      version: 5,
+      version: 6,
       testTypeId: "SOA",
       caption: "Legacy Header",
       side: "left",
@@ -727,7 +845,7 @@ describe("Excel evidence service", () => {
     });
 
     expect(JSON.parse(legacyManaged.altTextDescription ?? "{}")).toMatchObject({
-      version: 5,
+      version: 6,
       testTypeId: "GENERAL",
       side: "left",
     });
@@ -1080,7 +1198,7 @@ describe("Excel evidence service", () => {
     const firstMetadata = JSON.parse(firstA.altTextDescription ?? "{}");
     const secondMetadata = JSON.parse(secondA.altTextDescription ?? "{}");
     const bMetadata = JSON.parse(b.altTextDescription ?? "{}");
-    expect(firstMetadata).toMatchObject({ version: 5, genericGroupHeader: "A" });
+    expect(firstMetadata).toMatchObject({ version: 6, genericGroupHeader: "A" });
     expect(secondMetadata.genericGroupId).toBe(firstMetadata.genericGroupId);
     expect(bMetadata.genericGroupId).not.toBe(firstMetadata.genericGroupId);
     expect(firstA.top).toBe(secondA.top);
@@ -1128,7 +1246,11 @@ describe("Excel evidence service", () => {
     expect(heading.values).toEqual([["User A"]]);
     expect(host.items.filter((shape) => !shape.deleted && shape.name.startsWith("EV__"))).toHaveLength(3);
     const inserted = host.items.find((shape) => shape.name === insertedName)!;
-    expect(JSON.parse(inserted.altTextDescription ?? "{}").heading.address).not.toBe(originalAddress);
+    // The tester's edit is adopted as the group's heading instead of creating a duplicate "A".
+    const insertedHeading = JSON.parse(inserted.altTextDescription ?? "{}").heading;
+    expect(insertedHeading.address).toBe(originalAddress);
+    expect(insertedHeading.text).toBe("User A");
+    expect([...host.headingCells.values()].filter((cell) => cell.values[0][0] === "A")).toHaveLength(0);
   });
 
   it("keeps duplicate legacy Header occurrences separate and targets most recent", async () => {
@@ -1368,8 +1490,10 @@ describe("Excel evidence service", () => {
     const afp = host.items.find((shape) => shape.name === afpName)!;
     const pdfMetadata = JSON.parse(pdf.altTextDescription ?? "{}");
     const afpMetadata = JSON.parse(afp.altTextDescription ?? "{}");
-    expect(pdf.top).toBe(700);
-    expect(afp.top).toBe(700);
+    // Manually nudged picture snaps back to a row boundary, below the user rows, beside its partner.
+    expect(pdf.top % 15).toBe(0);
+    expect(pdf.top).toBeGreaterThanOrEqual(45 * 15);
+    expect(afp.top).toBe(pdf.top);
     expect(pdfMetadata.heading.address.slice(1)).toBe(afpMetadata.heading.address.slice(1));
   });
 
@@ -1507,6 +1631,96 @@ describe("Excel evidence service", () => {
     expect(
       (host.settingsValues.get(EVIDENCE_GROUP_ORDERS_KEY) as { entries: unknown[] }).entries,
     ).toEqual([]);
+  });
+
+  it("aligns images to real row tops when rows have custom heights", async () => {
+    const host = createHost();
+    for (let row = 0; row < 120; row += 1) if (row % 4 === 0) host.rowHeights.set(row, 48);
+    const pdfName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "PDF_PAPER", image, caption: "" });
+    const afpName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "AFP", image, caption: "" });
+    const pdf = host.items.find((shape) => shape.name === pdfName)!;
+    const afp = host.items.find((shape) => shape.name === afpName)!;
+    const pdfHeading = JSON.parse(pdf.altTextDescription ?? "{}").heading.address as string;
+    const afpHeading = JSON.parse(afp.altTextDescription ?? "{}").heading.address as string;
+    const headingRow = Number(pdfHeading.slice(1)) - 1;
+    const topOfRow = (row: number) =>
+      Array.from({ length: row }, (_, index) => host.rowHeights.get(index) ?? 15).reduce((sum, value) => sum + value, 0);
+    expect(afpHeading).toBe(`F${headingRow + 1}`);
+    expect(pdf.top).toBe(topOfRow(headingRow + 1));
+    expect(afp.top).toBe(pdf.top);
+  });
+
+  it("wraps later screenshots around user notes typed below evidence", async () => {
+    const host = createHost();
+    const firstName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "GENERIC_SCREENSHOT", image, caption: "Steps" });
+    const first = host.items.find((shape) => shape.name === firstName)!;
+    const firstTop = first.top;
+    const noteRow = Math.ceil((first.top + first.height) / 15) + 3;
+    (host.sheet.getRangeByIndexes(noteRow, 2) as { values: string[][] }).values = [["Tester note"]];
+    host.usedRange.height = (noteRow + 1) * 15;
+
+    const secondName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "GENERIC_SCREENSHOT", image, caption: "Steps" });
+    const second = host.items.find((shape) => shape.name === secondName)!;
+    expect(first.top).toBe(firstTop);
+    expect(second.top).toBeGreaterThanOrEqual((noteRow + 2) * 15);
+    expect((host.sheet.getRangeByIndexes(noteRow, 2) as { values: string[][] }).values).toEqual([["Tester note"]]);
+  });
+
+  it("inserts a header without a picture and joins later matching screenshots to it", async () => {
+    const host = createHost();
+    await expect(insertHeaderOnly(scenario, "SOA", "Login flow")).resolves.toBe('header "Login flow"');
+    const headerCell = [...host.headingCells.values()].find((cell) => cell.values[0][0] === "Login flow")!;
+    expect(headerCell.format.fill.color).toBe("#D9D9D9");
+
+    await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "GENERIC_SCREENSHOT", image, caption: "Other" });
+    const joinedName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "GENERIC_SCREENSHOT", image, caption: "Login flow" });
+    const joined = host.items.find((shape) => shape.name === joinedName)!;
+    const headerRow = Number(JSON.parse(joined.altTextDescription ?? "{}").heading.address.slice(1)) - 1;
+    expect(joined.top).toBe((headerRow + 1) * 15);
+    expect([...host.headingCells.values()].filter((cell) => cell.values[0][0] === "Login flow")).toHaveLength(1);
+
+    const groups = await readEvidenceArrangement(scenario, "SOA");
+    expect(groups.groups.map((group) => group.label)).toEqual(["Login flow", "Other"]);
+    await expect(insertHeaderOnly(scenario, "SOA", "Login flow")).rejects.toThrow(/already exists/);
+  });
+
+  it("removes a header-only entry when it is the latest addition", async () => {
+    const host = createHost();
+    await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "INVOICING", image, caption: "" });
+    await insertHeaderOnly(scenario, "SOA", "Next section");
+    expect([...host.headingCells.values()].some((cell) => cell.values[0][0] === "Next section")).toBe(true);
+    await expect(removeLastInsertedEvidence(scenario, "SOA")).resolves.toBe('header "Next section"');
+    expect([...host.headingCells.values()].some((cell) => cell.values[0][0] === "Next section")).toBe(false);
+    expect(host.items.some((shape) => shape.name.includes("INVOICING") && !shape.deleted)).toBe(true);
+  });
+
+  it("picks up an already-selected pasted picture and later selections without events", async () => {
+    vi.useFakeTimers();
+    const active = { id: "pic-1", name: "Picture 9", type: "Image", isNullObject: false, load: vi.fn() };
+    const context = {
+      workbook: {
+        getActiveShapeOrNullObject: vi.fn(() => ({ ...active })),
+        worksheets: { getActiveWorksheet: vi.fn(() => ({ id: "sheet-1", load: vi.fn() })) },
+      },
+      sync: vi.fn(async () => undefined),
+    };
+    vi.stubGlobal("Office", { context: { requirements: { isSetSupported: () => true } } });
+    vi.stubGlobal("Excel", { run: (callback: (value: typeof context) => unknown) => callback(context) });
+    const handler = vi.fn();
+    const watcher = await watchPictureSelection(handler, 100);
+    expect(handler).toHaveBeenCalledWith({ worksheetId: "sheet-1", shapeId: "pic-1", name: "Picture 9" });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(handler).toHaveBeenCalledTimes(1);
+    active.id = "pic-2";
+    active.name = "Picture 10";
+    await vi.advanceTimersByTimeAsync(150);
+    expect(handler).toHaveBeenCalledTimes(2);
+    active.name = "EV__TS4_1_1__PDF_PAPER__001";
+    active.id = "pic-3";
+    await vi.advanceTimersByTimeAsync(150);
+    expect(handler).toHaveBeenCalledTimes(2);
+    await watcher.stop();
+    vi.useRealTimers();
   });
 
   it("escapes dynamic heading text before writing to Excel", () => {

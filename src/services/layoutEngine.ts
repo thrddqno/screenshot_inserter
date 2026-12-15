@@ -25,6 +25,10 @@ export interface LayoutImage {
   side?: GenericSide;
   genericGroupId?: string;
   genericGroupHeader?: string;
+  /** A Generic header placed without any screenshot. It anchors a group but occupies no image row. */
+  headerOnly?: boolean;
+  /** Keep the current width/height (converted evidence) instead of fitting to the slot width. */
+  preserveSize?: boolean;
 }
 
 export interface ImagePlacement extends Rectangle {
@@ -74,6 +78,7 @@ export interface EvidenceLayoutGroup {
   moduleIds: ModuleId[];
   rows: LayoutImage[][];
   genericHeading?: string;
+  headerOnlyItems: LayoutImage[];
 }
 
 export interface EvidenceGroupDescriptor {
@@ -84,7 +89,7 @@ export interface EvidenceGroupDescriptor {
   firstSequence: number;
   kind: "module" | "paired" | "generic";
   showHeading: boolean;
-  anchored?: boolean;
+  converted?: boolean;
 }
 
 interface SequencedImage {
@@ -94,6 +99,7 @@ interface SequencedImage {
 }
 
 const canShareChronologicalRow = (first: SequencedImage, second: SequencedImage): boolean => {
+  if (first.image.headerOnly || second.image.headerOnly) return false;
   if (first.image.moduleId === "GENERIC_SCREENSHOT" || second.image.moduleId === "GENERIC_SCREENSHOT") {
     return (
       first.image.moduleId === "GENERIC_SCREENSHOT" &&
@@ -205,6 +211,7 @@ const buildEvidenceGroups = (
       moduleIds,
       rows: [row],
       genericHeading: isGeneric ? first.genericHeading : undefined,
+      headerOnlyItems: [],
     };
     groups.push(group);
     if (isGeneric && first.genericGroupId) stableGenericGroups.set(signature, group);
@@ -214,7 +221,11 @@ const buildEvidenceGroups = (
 
   for (const group of groups) {
     if (group.moduleIds[0] === "GENERIC_SCREENSHOT") {
-      const genericImages = group.rows.flat().sort((first, second) => first.sequence - second.sequence);
+      const allGeneric = group.rows.flat();
+      group.headerOnlyItems = allGeneric.filter((image) => image.headerOnly);
+      const genericImages = allGeneric
+        .filter((image) => !image.headerOnly)
+        .sort((first, second) => first.sequence - second.sequence);
       group.rows = [];
       for (let index = 0; index < genericImages.length; index += 1) {
         const first = genericImages[index];
@@ -258,7 +269,7 @@ const descriptorForGroup = (group: EvidenceLayoutGroup): EvidenceGroupDescriptor
     label: isGeneric ? group.genericHeading || "Generic Screenshot" : labels.join(" + "),
     moduleIds,
     imageCount: images.length,
-    firstSequence: Math.min(...images.map((image) => image.sequence)),
+    firstSequence: Math.min(...[...images, ...group.headerOnlyItems].map((image) => image.sequence)),
     kind: isGeneric ? "generic" : moduleIds.length > 1 ? "paired" : "module",
     showHeading: isGeneric
       ? group.genericHeading !== ""

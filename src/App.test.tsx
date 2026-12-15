@@ -15,9 +15,8 @@ const preferences = (testTypeId: TestTypeId) => ({
 describe("task pane", () => {
   beforeEach(() => {
     vi.spyOn(updateService, "checkForAppUpdate").mockResolvedValue(null);
-    vi.spyOn(excelService, "subscribeWorkbookPictureActivated").mockResolvedValue({
-      refresh: vi.fn(async () => undefined),
-      unsubscribe: vi.fn(async () => undefined),
+    vi.spyOn(excelService, "watchPictureSelection").mockResolvedValue({
+      stop: vi.fn(async () => undefined),
     });
   });
 
@@ -410,13 +409,10 @@ describe("task pane", () => {
       name: "Picture 7",
     };
     let pictureHandler: excelService.WorkbookPictureActivatedHandler | undefined;
-    const refreshPictures = vi.fn(async () => undefined);
-    vi.mocked(excelService.subscribeWorkbookPictureActivated).mockImplementation(async (handler) => {
+    const stopWatching = vi.fn(async () => undefined);
+    vi.mocked(excelService.watchPictureSelection).mockImplementation(async (handler) => {
       pictureHandler = handler;
-      return {
-        refresh: refreshPictures,
-        unsubscribe: vi.fn(async () => undefined),
-      };
+      return { stop: stopWatching };
     });
     vi.spyOn(excelService, "isOfficeHostAvailable").mockReturnValue(true);
     vi.spyOn(workbookPreferences, "readWorkbookPreferences").mockResolvedValue({
@@ -448,12 +444,13 @@ describe("task pane", () => {
     render(<App />);
     await screen.findByText("TS7.1");
     fireEvent.click(screen.getByRole("button", { name: "Use pasted Excel picture" }));
-    expect(await screen.findByText("Click the picture you pasted onto the destination worksheet.")).toBeVisible();
-    expect(refreshPictures).toHaveBeenCalled();
+    expect(await screen.findByText(/Click the picture you pasted on the worksheet/)).toBeVisible();
+    await waitFor(() => expect(pictureHandler).toBeDefined());
 
     await act(async () => {
       await pictureHandler?.(pastedPicture);
     });
+    expect(stopWatching).toHaveBeenCalled();
     expect(await screen.findByAltText("Pending screenshot preview")).toBeVisible();
     expect(screen.getByText("Worksheet picture: Picture 7")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Insert" }));

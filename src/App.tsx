@@ -11,10 +11,12 @@ import {
   isOfficeHostAvailable,
   readCurrentScenario,
   readEvidenceArrangement,
+  insertHeaderOnly,
   removeLastInsertedEvidence,
   resetEvidenceArrangement,
-  subscribeWorkbookPictureActivated,
-  type WorkbookPictureSubscription,
+  tidyEvidence,
+  watchPictureSelection,
+  type PictureSelectionWatcher,
   subscribeWorksheetActivated,
   updateScenarioStatus,
   type EvidenceArrangement,
@@ -107,7 +109,7 @@ export default function App() {
   const preferenceWriteTimerRef = useRef<number | undefined>(undefined);
   const updateCheckRunningRef = useRef(false);
   const pictureSelectionArmedRef = useRef(false);
-  const pictureSubscriptionRef = useRef<WorkbookPictureSubscription | null>(null);
+  const pictureWatcherRef = useRef<PictureSelectionWatcher | null>(null);
   const workbookOperationRef = useRef(false);
   const deferredRefreshRef = useRef(false);
   const pasteGenerationRef = useRef(0);
@@ -196,6 +198,12 @@ export default function App() {
     if (previous && previous !== next) URL.revokeObjectURL(previous.previewUrl);
   }, []);
 
+  const stopPictureWatcher = useCallback(() => {
+    const watcher = pictureWatcherRef.current;
+    pictureWatcherRef.current = null;
+    if (watcher) void watcher.stop().catch(() => undefined);
+  }, []);
+
   const flushPreferences = useCallback(async () => {
     if (preferenceWriteRunningRef.current) return;
     preferenceWriteRunningRef.current = true;
@@ -263,6 +271,7 @@ export default function App() {
     const generation = ++pasteGenerationRef.current;
     pictureSelectionArmedRef.current = false;
     setPictureSelectionArmed(false);
+    stopPictureWatcher();
     setPasteBusy(true);
     setMessage({ kind: "info", text: progressMessage });
     try {
@@ -284,13 +293,12 @@ export default function App() {
     } finally {
       if (mountedRef.current && generation === pasteGenerationRef.current) setPasteBusy(false);
     }
-  }, [replacePendingImage]);
+  }, [replacePendingImage, stopPictureWatcher]);
 
   useEffect(() => {
     mountedRef.current = true;
     let disposed = false;
     let unsubscribe: (() => Promise<void>) | undefined;
-    let pictureSubscription: WorkbookPictureSubscription | undefined;
 
     if (!isOfficeHostAvailable()) {
       setPreferencesLoaded(true);
@@ -317,29 +325,6 @@ export default function App() {
         setCaption(restoredForm.header);
         setStatus(preferencesRef.current.status);
         setPreferencesLoaded(true);
-
-        try {
-          pictureSubscription = await subscribeWorkbookPictureActivated(async (picture) => {
-            if (disposed || viewRef.current !== "insert" || !pictureSelectionArmedRef.current) return;
-            if (workbookOperationRef.current) {
-              setMessage({ kind: "error", text: "Wait for workbook operation to finish before selecting a picture." });
-              return;
-            }
-            await acceptImage(
-              () => getWorkbookPicturePreview(picture),
-              `Reading pasted Excel picture ${picture.name}…`,
-              picture,
-              `Pasted Excel picture ready: ${picture.name}.`,
-            );
-          });
-          if (disposed) {
-            void pictureSubscription.unsubscribe().catch(() => undefined);
-            return;
-          }
-          pictureSubscriptionRef.current = pictureSubscription;
-        } catch {
-          // Clipboard screenshots remain available if shape activation events are unsupported.
-        }
 
         try {
           const removeHandler = await subscribeWorksheetActivated(async () => {
@@ -374,7 +359,9 @@ export default function App() {
       disposed = true;
       mountedRef.current = false;
       pictureSelectionArmedRef.current = false;
-      pictureSubscriptionRef.current = null;
+      const watcher = pictureWatcherRef.current;
+      pictureWatcherRef.current = null;
+      if (watcher) void watcher.stop().catch(() => undefined);
       pasteGenerationRef.current += 1;
       const pending = pendingImageRef.current;
       pendingImageRef.current = null;
@@ -384,7 +371,6 @@ export default function App() {
         window.clearTimeout(preferenceWriteTimerRef.current);
       }
       if (unsubscribe) void unsubscribe().catch(() => undefined);
-      if (pictureSubscription) void pictureSubscription.unsubscribe().catch(() => undefined);
     };
   }, [acceptImage, refreshScenario]);
 
@@ -435,6 +421,7 @@ export default function App() {
   const clearPending = () => {
     pictureSelectionArmedRef.current = false;
     setPictureSelectionArmed(false);
+    stopPictureWatcher();
     pasteGenerationRef.current += 1;
     setPasteBusy(false);
     replacePendingImage(null);
@@ -445,18 +432,66 @@ export default function App() {
     if (pictureSelectionArmedRef.current) {
       pictureSelectionArmedRef.current = false;
       setPictureSelectionArmed(false);
+      stopPictureWatcher();
       setMessage({ kind: "info", text: "Pasted picture selection cancelled." });
       return;
     }
-    if (!beginWorkbookOperation()) return;
-    setMessage({ kind: "info", text: "Finding pasted Excel pictures…" });
+    if (workbookOperationRef.current) return;
+    pictureSelectionArmedRef.current = true;
+    setPictureSelectionArmed(true);
+    setMessage({
+      kind: "info",
+      text: "Click the picture you pasted on the worksheet. An already-selected picture is picked up automatically.",
+    });
     try {
-      const subscription = pictureSubscriptionRef.current;
-      if (!subscription) throw new Error("Worksheet picture selection is unavailable in this Excel version.");
-      await subscription.refresh();
-      pictureSelectionArmedRef.current = true;
-      setPictureSelectionArmed(true);
-      setMessage({ kind: "info", text: "Click the picture you pasted onto the destination worksheet." });
+      stopPictureWatcher();
+      const watcher = await watchPictureSelection(async (picture) => {
+        if (!mountedRef.current || viewRef.current !== "insert" || !pictureSelectionArmedRef.current) return;
+        if (workbookOperationRef.current) {
+          setMessage({ kind: "error", text: "Wait for workbook operation to finish before selecting a picture." });
+          return;
+        }
+        await acceptImage(
+          () => getWorkbookPicturePreview(picture),
+          `Reading pasted Excel picture ${picture.name}…`,
+          picture,
+          `Pasted Excel picture ready: ${picture.name}.`,
+        );
+      });
+      if (!pictureSelectionArmedRef.current || !mountedRef.current) {
+        void watcher.stop();
+        return;
+      }
+      pictureWatcherRef.current = watcher;
+    } catch (error) {
+      pictureSelectionArmedRef.current = false;
+      setPictureSelectionArmed(false);
+      setMessage({ kind: "error", text: errorMessage(error) });
+    }
+  };
+
+  const handleAddHeaderOnly = async () => {
+    const scenarioIntent = scenario;
+    const text = caption;
+    if (!scenarioIntent || text.trim() === "" || !beginWorkbookOperation()) return;
+    setMessage({ kind: "info", text: "Adding header…" });
+    try {
+      await insertHeaderOnly(scenarioIntent, testTypeId, text);
+      setMessage({ kind: "success", text: `Added header "${text}". Screenshots with this Header will go under it.` });
+    } catch (error) {
+      setMessage({ kind: "error", text: errorMessage(error) });
+    } finally {
+      finishWorkbookOperation();
+    }
+  };
+
+  const handleTidy = async () => {
+    const scenarioIntent = scenario;
+    if (!scenarioIntent || !beginWorkbookOperation()) return;
+    setMessage({ kind: "info", text: "Re-aligning evidence…" });
+    try {
+      await tidyEvidence(scenarioIntent, testTypeId);
+      setMessage({ kind: "success", text: "Evidence re-aligned." });
     } catch (error) {
       setMessage({ kind: "error", text: errorMessage(error) });
     } finally {
@@ -533,6 +568,7 @@ export default function App() {
     if (!scenarioIntent || !beginWorkbookOperation()) return;
     pictureSelectionArmedRef.current = false;
     setPictureSelectionArmed(false);
+    stopPictureWatcher();
     pasteGenerationRef.current += 1;
     setPasteBusy(false);
     viewRef.current = "arrange";
@@ -591,6 +627,7 @@ export default function App() {
     if (!scenario || busy) return;
     pictureSelectionArmedRef.current = false;
     setPictureSelectionArmed(false);
+    stopPictureWatcher();
     viewRef.current = "convert";
     setView("convert");
   };
@@ -744,6 +781,15 @@ export default function App() {
         >
           Convert Existing
         </button>
+        <button
+          className="button button-secondary"
+          type="button"
+          title="Snap all managed evidence back into place and around your own content"
+          disabled={busy || !scenario}
+          onClick={() => void handleTidy()}
+        >
+          Re-align
+        </button>
       </div>
 
       <section className="panel scenario-panel" aria-labelledby="scenario-heading">
@@ -842,6 +888,15 @@ export default function App() {
                   Clear
                 </button>
               </div>
+              <button
+                className="button button-secondary add-header-button"
+                type="button"
+                disabled={busy || !scenario || caption.trim() === ""}
+                onClick={() => void handleAddHeaderOnly()}
+              >
+                <AppIcon name="plus" />
+                Add header only
+              </button>
             </div>
           </>
         ) : null}
@@ -884,7 +939,7 @@ export default function App() {
           <button
             className="button button-secondary"
             type="button"
-            disabled={busy}
+            disabled={busy && !pictureSelectionArmed}
             onClick={() => void handleUsePastedPicture()}
           >
             <AppIcon name="paste" />

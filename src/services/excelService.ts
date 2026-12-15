@@ -24,17 +24,30 @@ import {
   saveGroupOrder,
 } from "./evidenceArrangement";
 import {
-  buildLayout,
-  findFirstAvailableTop,
   getEvidenceGroups,
   getEvidenceLayoutGroups,
-  mergeVerticalObstacleBands,
   type EvidenceGroupDescriptor,
   type LayoutAnchors,
   type LayoutImage,
-  type Rectangle,
-  type VerticalObstacleBand,
 } from "./layoutEngine";
+import {
+  ArrayRowGrid,
+  DEFAULT_FLOW_SPACING,
+  MAX_ROW_INDEX,
+  planFlowLayout,
+  RowGridExhaustedError,
+  type FlowPlan,
+  type PointBand,
+} from "./flowLayout";
+import {
+  headerEntriesFor,
+  headerOnlyGroupId,
+  headerOnlyName,
+  headerSequencesForScenario,
+  loadHeaderOnlyStore,
+  saveHeaderOnlyStore,
+  type HeaderOnlyEntry,
+} from "./headerStore";
 import {
   captionShapeName,
   imageShapeName,
@@ -51,9 +64,10 @@ const STATUS_TAB_COLORS: Record<Exclude<EvidenceStatus, "UNCHANGED">, string> = 
 };
 const DISCOVERED_STATUS_ADDRESS = /^[A-P](?:[1-9]|1[0-2])$/;
 const CAPTION_MAXIMUM_LENGTH = 500;
-const MANAGED_METADATA_VERSION = 5;
+const MANAGED_METADATA_VERSION = 6;
 const GENERIC_GROUP_ID = /^[A-Za-z0-9:_-]{1,100}$/;
 const CONVERSION_JOURNAL_KEY = "testEvidenceInserter.conversionJournal";
+const ARRANGEMENT_JOURNAL_KEY = "testEvidenceInserter.arrangementJournal";
 
 interface ManagedHeadingMetadata {
   address: string;
@@ -61,6 +75,7 @@ interface ManagedHeadingMetadata {
   rangeAddress?: string;
   origin?: "generated" | "adopted";
   columnCount?: 1 | 4;
+  formula?: string;
 }
 
 interface ManagedShapeMetadata {
@@ -73,6 +88,8 @@ interface ManagedShapeMetadata {
   heading?: ManagedHeadingMetadata;
   conversionId?: string;
   sourceShapeId?: string;
+  conversionKind?: "headed" | "headerless";
+  unitId?: string;
 }
 
 interface ConversionJournalItem {
@@ -98,8 +115,31 @@ interface ConversionJournal {
   headerRowIndex: number;
   headerColumnIndex: 0 | 5;
   headerText: string;
+  headerless?: boolean;
   items: ConversionJournalItem[];
 }
+
+interface ArrangementJournal {
+  version: 1;
+  worksheetName: string;
+  scenarioId: string;
+  testTypeId: TestTypeId;
+  requestedOrder: string[] | null;
+}
+
+const parseArrangementJournal = (value: unknown): ArrangementJournal | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const journal = value as Partial<ArrangementJournal>;
+  const order = journal.requestedOrder === null ? null : normalizeGroupOrder(journal.requestedOrder);
+  if (
+    journal.version !== 1 ||
+    typeof journal.worksheetName !== "string" ||
+    typeof journal.scenarioId !== "string" ||
+    !isTestTypeId(journal.testTypeId) ||
+    (journal.requestedOrder !== null && !order)
+  ) return undefined;
+  return { ...journal, requestedOrder: order } as ArrangementJournal;
+};
 
 const parseConversionJournal = (value: unknown): ConversionJournal | undefined => {
   if (!value || typeof value !== "object") return undefined;
@@ -114,9 +154,9 @@ const parseConversionJournal = (value: unknown): ConversionJournal | undefined =
     !isTestTypeId(journal.testTypeId) ||
     !journal.moduleId ||
     !TEST_TYPE_PROFILES[journal.testTypeId].moduleIds.includes(journal.moduleId) ||
-    !Number.isInteger(journal.headerRowIndex) ||
-    (journal.headerColumnIndex !== 0 && journal.headerColumnIndex !== 5) ||
-    typeof journal.headerText !== "string" ||
+    (!journal.headerless && !Number.isInteger(journal.headerRowIndex)) ||
+    (!journal.headerless && journal.headerColumnIndex !== 0 && journal.headerColumnIndex !== 5) ||
+    (!journal.headerless && typeof journal.headerText !== "string") ||
     !Array.isArray(journal.items) ||
     journal.items.length === 0 ||
     journal.items.length > 200
@@ -155,7 +195,7 @@ const parseManagedMetadata = (
   try {
     const value = JSON.parse(description) as Partial<ManagedShapeMetadata>;
     if (
-      (value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4 || value.version === MANAGED_METADATA_VERSION) &&
+      (value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4 || value.version === 5 || value.version === MANAGED_METADATA_VERSION) &&
       typeof value.caption === "string" &&
       value.caption.length <= CAPTION_MAXIMUM_LENGTH
     ) {
@@ -200,6 +240,9 @@ const parseManagedMetadata = (
                 rangeAddress: typeof heading.rangeAddress === "string" ? heading.rangeAddress : undefined,
                 origin: heading.origin === "adopted" ? "adopted" : heading.origin === "generated" ? "generated" : undefined,
                 columnCount: heading.columnCount === 1 || heading.columnCount === 4 ? heading.columnCount : undefined,
+                formula: typeof heading.formula === "string" && heading.formula.length <= 1_000
+                  ? heading.formula
+                  : undefined,
               }
             : undefined,
         conversionId: typeof value.conversionId === "string" && value.conversionId.length <= 100
@@ -208,6 +251,14 @@ const parseManagedMetadata = (
         sourceShapeId: typeof value.sourceShapeId === "string" && value.sourceShapeId.length <= 255
           ? value.sourceShapeId
           : undefined,
+        conversionKind: value.conversionKind === "headed" || value.conversionKind === "headerless"
+          ? value.conversionKind
+          : value.conversionId
+            ? value.heading ? "headed" : "headerless"
+            : undefined,
+        unitId: typeof value.unitId === "string" && value.unitId.length <= 150
+          ? value.unitId
+          : value.conversionId,
       };
     }
   } catch {
@@ -426,6 +477,94 @@ export const subscribeWorkbookPictureActivated = async (
   return { refresh, unsubscribe };
 };
 
+export const supportsActiveShapeReading = (): boolean => {
+  try {
+    return Boolean(Office?.context?.requirements?.isSetSupported?.("ExcelApi", "1.19"));
+  } catch {
+    return false;
+  }
+};
+
+/** Reads the picture currently selected in Excel (ExcelApi 1.19+). Null when none or not a plain picture. */
+export const readActivePicture = async (): Promise<WorkbookPictureReference | null> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  return Excel.run(async (context) => {
+    const shape = context.workbook.getActiveShapeOrNullObject();
+    const worksheet = context.workbook.worksheets.getActiveWorksheet();
+    shape.load("id,name,type");
+    worksheet.load("id");
+    await context.sync();
+    if (shape.isNullObject || shape.type !== "Image" || isManagedShapeName(shape.name)) return null;
+    return { worksheetId: worksheet.id, shapeId: shape.id, name: shape.name };
+  });
+};
+
+export interface PictureSelectionWatcher {
+  stop: () => Promise<void>;
+}
+
+/**
+ * Watches for the tester selecting an unmanaged picture while picking is armed.
+ *
+ * Old behaviour only listened for "shape activated" events on pictures that existed when the
+ * button was pressed, so a picture that was already selected (the normal state right after
+ * Ctrl+V) or pasted afterwards was never seen. This watcher:
+ *  - reports the currently selected picture immediately,
+ *  - polls the active shape while armed (ExcelApi 1.19+), and
+ *  - otherwise falls back to activation events, re-registering new pictures every poll.
+ */
+export const watchPictureSelection = async (
+  handler: WorkbookPictureActivatedHandler,
+  pollMs = 400,
+): Promise<PictureSelectionWatcher> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  let stopped = false;
+  let lastKey: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let fallback: WorkbookPictureSubscription | undefined;
+
+  const report = async (picture: WorkbookPictureReference | null) => {
+    if (stopped) return;
+    const key = picture ? pictureKey(picture.worksheetId, picture.shapeId) : undefined;
+    if (key === lastKey) return;
+    lastKey = key;
+    if (picture) await handler(picture);
+  };
+
+  if (supportsActiveShapeReading()) {
+    const tick = async () => {
+      if (stopped) return;
+      try {
+        await report(await readActivePicture());
+      } catch {
+        // Transient host errors (e.g. while Excel is in cell edit mode) are retried next tick.
+      }
+      if (!stopped) timer = setTimeout(() => void tick(), pollMs);
+    };
+    await tick();
+  } else {
+    fallback = await subscribeWorkbookPictureActivated((picture) => report(picture));
+    const refreshLoop = async () => {
+      if (stopped || !fallback) return;
+      try {
+        await fallback.refresh();
+      } catch {
+        // Keep trying; newly pasted pictures are registered on the next pass.
+      }
+      if (!stopped) timer = setTimeout(() => void refreshLoop(), Math.max(pollMs, 1_500));
+    };
+    timer = setTimeout(() => void refreshLoop(), Math.max(pollMs, 1_500));
+  }
+
+  return {
+    stop: async () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (fallback) await fallback.unsubscribe().catch(() => undefined);
+    },
+  };
+};
+
 const base64ToPngBlob = (encoded: string): Blob => {
   const marker = "base64,";
   const base64 = encoded.includes(marker) ? encoded.slice(encoded.indexOf(marker) + marker.length) : encoded;
@@ -493,6 +632,9 @@ export const readSelectedExistingHeader = async (
       .filter(({ text, index }) => text !== "" || rangeCellHasContent(selected.values[0]?.[index], selected.formulas[0]?.[index]));
     if (populated.length !== 1 || populated[0].text === "") {
       throw new ExcelServiceError("The selected header must contain exactly one visible text value.");
+    }
+    if (populated[0].index !== 0) {
+      throw new ExcelServiceError("The selected header text must start in column A or F.");
     }
     if (populated[0].text.length > CAPTION_MAXIMUM_LENGTH) {
       throw new ExcelServiceError(`Header exceeds ${CAPTION_MAXIMUM_LENGTH} characters.`);
@@ -596,9 +738,43 @@ export interface ConvertExistingEvidenceInput {
   scenario: ScenarioContext;
   testTypeId: TestTypeId;
   moduleId: ModuleId;
-  header: ExistingHeaderReference;
+  header?: ExistingHeaderReference;
   pictures: readonly ExistingEvidencePictureCandidate[];
 }
+
+export const readExistingPictureCandidate = async (
+  scenario: ScenarioContext,
+  picture: WorkbookPictureReference,
+): Promise<ExistingEvidencePictureCandidate> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  return Excel.run(async (context) => {
+    const sheet = context.workbook.worksheets.getItem(picture.worksheetId);
+    const shape = sheet.shapes.getItem(picture.shapeId);
+    const rightSlot = sheet.getRange(LAYOUT_CONFIG.rightAnchorRange);
+    sheet.load("name");
+    shape.load("id,name,type,left,top,width,height");
+    rightSlot.load("left");
+    await context.sync();
+    if (sheet.name !== scenario.worksheetName) {
+      throw new ExcelServiceError(`Select a picture on ${scenario.worksheetName}.`);
+    }
+    if (shape.type !== "Image" || isManagedShapeName(shape.name)) {
+      throw new ExcelServiceError("Select an unmanaged Excel picture.");
+    }
+    return {
+      worksheetId: picture.worksheetId,
+      shapeId: shape.id,
+      name: shape.name,
+      left: shape.left,
+      top: shape.top,
+      width: shape.width,
+      height: shape.height,
+      side: (shape.left + shape.width / 2 >= rightSlot.left ? "right" : "left") as GenericSide,
+    };
+  }).catch((error: unknown) => {
+    throw new ExcelServiceError(toMessage(error));
+  });
+};
 
 export const convertExistingEvidence = async ({
   scenario,
@@ -611,8 +787,12 @@ export const convertExistingEvidence = async ({
   if (!isTestTypeId(testTypeId) || !TEST_TYPE_PROFILES[testTypeId].moduleIds.includes(moduleId)) {
     throw new ExcelServiceError("Evidence type is unavailable for selected test type.");
   }
+  const headerless = !header;
+  if (headerless && EVIDENCE_MODULES[moduleId].showHeading) {
+    throw new ExcelServiceError("This evidence type requires a worksheet header.");
+  }
   const expectedColumn = EVIDENCE_MODULES[moduleId].placement === "right" ? 5 : 0;
-  if (header.worksheetName !== scenario.worksheetName || header.columnIndex !== expectedColumn) {
+  if (header && (header.worksheetName !== scenario.worksheetName || header.columnIndex !== expectedColumn)) {
     throw new ExcelServiceError("The selected existing header no longer matches this evidence type.");
   }
   const orderedPictures = [...pictures].sort(
@@ -620,26 +800,24 @@ export const convertExistingEvidence = async ({
   );
 
   return Excel.run(async (context) => {
-    const sheet = context.workbook.worksheets.getItem(header.worksheetId);
+    const worksheetId = header?.worksheetId ?? orderedPictures[0].worksheetId;
+    const sheet = context.workbook.worksheets.getItem(worksheetId);
     const shapes = sheet.shapes;
-    const sourceHeader = sheet.getRangeByIndexes(
-      header.rowIndex,
-      header.columnIndex,
-      1,
-      header.columnCount,
-    );
+    const sourceHeader = header
+      ? sheet.getRangeByIndexes(header.rowIndex, header.columnIndex, 1, header.columnCount)
+      : undefined;
     const { store: groupOrderStore, order: previousGroupOrder } = await loadGroupOrder(
       context,
       arrangementScope(scenario, testTypeId),
     );
     const journalSetting = context.workbook.settings.getItemOrNullObject(CONVERSION_JOURNAL_KEY);
     shapes.load("items/id,items/name,items/type,items/left,items/top,items/width,items/height,items/altTextDescription");
-    sourceHeader.load("text,values,formulas");
+    sourceHeader?.load("text,values,formulas");
     journalSetting.load("value");
     await context.sync();
 
-    const currentHeaderText = sourceHeader.text[0]?.map((value) => value.trim()).find(Boolean) ?? "";
-    if (currentHeaderText !== header.text) {
+    const currentHeaderText = sourceHeader?.text[0]?.map((value) => value.trim()).find(Boolean) ?? "";
+    if (header && currentHeaderText !== header.text) {
       throw new ExcelServiceError("The selected header changed. Read it again before converting.");
     }
     const targetScenarioKey = scenarioKey(scenario.scenarioId);
@@ -657,14 +835,17 @@ export const convertExistingEvidence = async ({
       storedJournal = undefined;
     }
     const matchingJournal = storedJournal &&
-      storedJournal.worksheetId === header.worksheetId &&
-      storedJournal.worksheetName === header.worksheetName &&
+      storedJournal.worksheetId === worksheetId &&
+      storedJournal.worksheetName === scenario.worksheetName &&
       storedJournal.scenarioId === scenario.scenarioId &&
       storedJournal.testTypeId === testTypeId &&
       storedJournal.moduleId === moduleId &&
-      storedJournal.headerRowIndex === header.rowIndex &&
-      storedJournal.headerColumnIndex === header.columnIndex &&
-      storedJournal.headerText === header.text
+      Boolean(storedJournal.headerless) === headerless &&
+      (headerless || (
+        storedJournal.headerRowIndex === header!.rowIndex &&
+        storedJournal.headerColumnIndex === header!.columnIndex &&
+        storedJournal.headerText === header!.text
+      ))
         ? storedJournal
         : undefined;
     if (storedJournal && !matchingJournal) {
@@ -701,7 +882,7 @@ export const convertExistingEvidence = async ({
         }
         return {
           picture: {
-            worksheetId: header.worksheetId,
+            worksheetId,
             shapeId: item.shapeId,
             name: item.sourceName,
             side: item.side,
@@ -717,7 +898,7 @@ export const convertExistingEvidence = async ({
       });
     } else {
       const selected = orderedPictures.map((picture) => {
-        if (picture.worksheetId !== header.worksheetId) {
+        if (picture.worksheetId !== worksheetId) {
           throw new ExcelServiceError(`Picture "${picture.name}" is on another worksheet.`);
         }
         const shape = shapeById.get(picture.shapeId);
@@ -736,8 +917,12 @@ export const convertExistingEvidence = async ({
         return { picture, shape };
       });
       const reservedNames = shapes.items.map((shape) => shape.name);
+      const headerSequenceFloor = Math.max(
+        0,
+        ...headerSequencesForScenario(await loadHeaderOnlyStore(context), scenario.worksheetName, scenario.scenarioId),
+      ) + 1;
       plans = selected.map(({ picture, shape }) => {
-        const sequence = nextEvidenceSequence(reservedNames, targetScenarioKey);
+        const sequence = Math.max(nextEvidenceSequence(reservedNames, targetScenarioKey), headerSequenceFloor);
         const name = imageShapeName(scenario.scenarioId, moduleId, sequence);
         if (reservedNames.includes(name)) throw new ExcelServiceError(`Managed picture name "${name}" already exists.`);
         reservedNames.push(name);
@@ -747,14 +932,15 @@ export const convertExistingEvidence = async ({
       context.workbook.settings.add(CONVERSION_JOURNAL_KEY, {
         version: 1,
         conversionId,
-        worksheetId: header.worksheetId,
-        worksheetName: header.worksheetName,
+        worksheetId,
+        worksheetName: scenario.worksheetName,
         scenarioId: scenario.scenarioId,
         testTypeId,
         moduleId,
-        headerRowIndex: header.rowIndex,
-        headerColumnIndex: header.columnIndex,
-        headerText: header.text,
+        headerRowIndex: header?.rowIndex ?? -1,
+        headerColumnIndex: header?.columnIndex ?? 0,
+        headerText: header?.text ?? "",
+        headerless,
         items: plans.map(({ picture, sequence, name }) => ({
           shapeId: picture.shapeId,
           sourceName: picture.name,
@@ -770,40 +956,51 @@ export const convertExistingEvidence = async ({
       await context.sync();
     }
     const genericGroupId = moduleId === "GENERIC_SCREENSHOT" ? `generic:${plans[0].sequence}` : undefined;
-    const anchorAddress = rowAddress(header.rowIndex, header.columnIndex);
-    const finalColumn = header.columnIndex + header.columnCount - 1;
-    const finalColumnName = String.fromCharCode(65 + finalColumn);
-    const rangeAddress = `${anchorAddress}:${finalColumnName}${header.rowIndex + 1}`;
-    const heading: ManagedHeadingMetadata = {
-      address: anchorAddress,
-      rangeAddress,
-      text: header.text,
-      origin: "adopted",
-      columnCount: header.columnCount,
-    };
+    const heading: ManagedHeadingMetadata | undefined = header
+      ? (() => {
+          const anchorAddress = rowAddress(header.rowIndex, header.columnIndex);
+          const finalColumn = header.columnIndex + header.columnCount - 1;
+          const finalColumnName = String.fromCharCode(65 + finalColumn);
+          return {
+            address: anchorAddress,
+            rangeAddress: `${anchorAddress}:${finalColumnName}${header.rowIndex + 1}`,
+            text: header.text,
+            origin: "adopted",
+            columnCount: header.columnCount,
+            formula: typeof sourceHeader?.formulas[0]?.[0] === "string" && sourceHeader.formulas[0][0] !== ""
+              ? sourceHeader.formulas[0][0]
+              : undefined,
+          };
+        })()
+      : undefined;
+    const unitId = heading ? `heading:${worksheetId}:${heading.rangeAddress}` : conversionId;
 
     const convertedMetadataByShapeId = new Map<string, ManagedShapeMetadata>();
     for (const { picture, shape, name } of plans) {
       const metadata: ManagedShapeMetadata = {
         version: MANAGED_METADATA_VERSION,
         testTypeId,
-        caption: moduleId === "GENERIC_SCREENSHOT" ? header.text : "",
+        caption: moduleId === "GENERIC_SCREENSHOT" ? header?.text ?? "" : "",
         side: moduleId === "GENERIC_SCREENSHOT" ? picture.side : undefined,
         genericGroupId,
-        genericGroupHeader: moduleId === "GENERIC_SCREENSHOT" ? header.text : undefined,
+        genericGroupHeader: moduleId === "GENERIC_SCREENSHOT" ? header?.text ?? "" : undefined,
         heading,
         conversionId,
         sourceShapeId: picture.shapeId,
+        conversionKind: headerless ? "headerless" : "headed",
+        unitId,
       };
       shape.name = name;
       shape.altTextTitle = EVIDENCE_MODULES[moduleId].displayName;
       shape.altTextDescription = JSON.stringify(metadata);
       convertedMetadataByShapeId.set(shape.id, metadata);
     }
-    const headerAnchor = sheet.getRangeByIndexes(header.rowIndex, header.columnIndex, 1, 1);
-    headerAnchor.format.fill.color = LAYOUT_CONFIG.headingFillColor;
-    headerAnchor.format.font.bold = true;
-    headerAnchor.format.font.color = LAYOUT_CONFIG.headingFontColor;
+    if (header) {
+      const headerAnchor = sheet.getRangeByIndexes(header.rowIndex, header.columnIndex, 1, 1);
+      headerAnchor.format.fill.color = LAYOUT_CONFIG.headingFillColor;
+      headerAnchor.format.font.bold = true;
+      headerAnchor.format.font.color = LAYOUT_CONFIG.headingFontColor;
+    }
 
     const targetNameByShapeId = new Map(plans.map(({ picture, name }) => [picture.shapeId, name]));
     const managed = shapes.items.flatMap((shape) => {
@@ -939,33 +1136,13 @@ export interface InsertEvidenceInput {
   adoptedHeader?: ExistingHeaderReference;
 }
 
-const setShapeRectangle = (shape: Excel.Shape, rectangle: Rectangle): void => {
-  shape.left = rectangle.left;
-  shape.top = rectangle.top;
-  shape.width = rectangle.width;
-  shape.height = rectangle.height;
-};
+const rowAddress = (rowIndex: number, columnIndex: number): string =>
+  `${columnIndex === 5 ? "F" : "A"}${rowIndex + 1}`;
 
-const resolveRowAtTop = async (
-  context: Excel.RequestContext,
-  sheet: Excel.Worksheet,
-  targetTop: number,
-): Promise<number> => {
-  let rowIndex = Math.max(0, Math.floor(targetTop / 15));
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    const current = sheet.getRangeByIndexes(rowIndex, 0, 1, 1);
-    const next = sheet.getRangeByIndexes(rowIndex + 1, 0, 1, 1);
-    current.load("top");
-    next.load("top");
-    await context.sync();
-    if (current.top <= targetTop && next.top > targetTop) return rowIndex;
-    if (targetTop < current.top) {
-      rowIndex = Math.max(0, rowIndex - Math.max(1, Math.ceil((current.top - targetTop) / 15)));
-    } else {
-      rowIndex += Math.max(1, Math.floor((targetTop - next.top) / 15) + 1);
-    }
-  }
-  return rowIndex;
+const parseCellAddress = (address: string): { rowIndex: number; columnIndex: number } | undefined => {
+  const match = /^([A-Z])(\d+)/.exec(address);
+  if (!match) return undefined;
+  return { rowIndex: Number(match[2]) - 1, columnIndex: match[1].charCodeAt(0) - 65 };
 };
 
 const anchorsFromRanges = (
@@ -979,399 +1156,97 @@ const anchorsFromRanges = (
   full: { left: fullRange.left, top: 0, width: fullRange.width, height: 0 },
 });
 
-const rowAddress = (rowIndex: number, columnIndex: number): string =>
-  `${columnIndex === 5 ? "F" : "A"}${rowIndex + 1}`;
+const ROW_CHUNK = 1_000;
+const CELL_SCAN_CHUNK = 500;
 
-const loadUserCellBands = async (
-  context: Excel.RequestContext,
-  sheet: Excel.Worksheet,
-  ownedHeadings: ReadonlyMap<string, ManagedHeadingMetadata>,
-  adoptedHeader?: ExistingHeaderReference,
-): Promise<VerticalObstacleBand[]> => {
-  const usedRange = sheet.getRange("A:I").getUsedRangeOrNullObject(true);
-  usedRange.load("rowIndex,rowCount");
-  await context.sync();
-  if (usedRange.isNullObject || usedRange.rowCount <= 0) return [];
-  const occupiedRows: number[] = [];
-  const firstRow = usedRange.rowIndex;
-  const finalRow = Math.min(1_048_576, firstRow + usedRange.rowCount);
-  const chunkSize = 500;
-  for (let start = firstRow; start < finalRow; start += chunkSize) {
-    const count = Math.min(chunkSize, finalRow - start);
-    const chunk = sheet.getRangeByIndexes(start, 0, count, 9);
-    chunk.load("values,formulas");
-    await context.sync();
-    for (let offset = 0; offset < count; offset += 1) {
-      const rowIndex = start + offset;
-      const occupied = Array.from({ length: 9 }, (_, columnIndex) => columnIndex).some((columnIndex) => {
-        const value = chunk.values[offset]?.[columnIndex];
-        const formula = chunk.formulas[offset]?.[columnIndex];
-        if (!rangeCellHasContent(value, formula)) return false;
-        if (columnIndex === 0 || columnIndex === 5) {
-          const address = rowAddress(rowIndex, columnIndex);
-          const owned = ownedHeadings.get(address);
-          if (owned?.text === value) return false;
-          if (
-            adoptedHeader &&
-            adoptedHeader.rowIndex === rowIndex &&
-            adoptedHeader.columnIndex === columnIndex &&
-            adoptedHeader.text === value
-          ) return false;
-        }
-        return true;
-      });
-      if (occupied) occupiedRows.push(rowIndex);
-    }
+/** Loads real row heights (wrapped text, custom heights, hidden rows) in bulk. */
+class WorksheetRowMetrics {
+  private heights: number[] = [];
+
+  constructor(
+    private readonly context: Excel.RequestContext,
+    private readonly sheet: Excel.Worksheet,
+  ) {}
+
+  get grid(): ArrayRowGrid {
+    return new ArrayRowGrid(this.heights);
   }
-  if (occupiedRows.length === 0) return [];
 
-  const runs: Array<{ start: number; end: number }> = [];
-  for (const rowIndex of occupiedRows) {
-    const previous = runs.at(-1);
-    if (previous && rowIndex === previous.end + 1) previous.end = rowIndex;
-    else runs.push({ start: rowIndex, end: rowIndex });
+  get loaded(): number {
+    return this.heights.length;
   }
-  const ranges = runs.map((run) => ({
-    content: sheet.getRangeByIndexes(run.start, 0, run.end - run.start + 1, 9),
-    blank: sheet.getRangeByIndexes(Math.min(1_048_575, run.end + 1), 0, 1, 9),
-  }));
-  ranges.forEach(({ content, blank }) => {
-    content.load("top,height");
-    blank.load("top,height");
-  });
-  await context.sync();
-  return ranges.map(({ content, blank }) => ({
-    top: content.top,
-    bottom: Math.max(content.top + content.height, blank.top + blank.height),
-  }));
-};
 
-const bottomAfterBlankRow = async (
-  context: Excel.RequestContext,
-  sheet: Excel.Worksheet,
-  contentBottom: number,
-): Promise<number> => {
-  const rowIndex = await resolveRowAtTop(context, sheet, contentBottom);
-  const containing = sheet.getRangeByIndexes(rowIndex, 0, 1, 1);
-  containing.load("top,height");
-  await context.sync();
-  const blankRowIndex = containing.top + 0.01 < contentBottom ? Math.min(1_048_575, rowIndex + 1) : rowIndex;
-  const blank = sheet.getRangeByIndexes(blankRowIndex, 0, 1, 1);
-  blank.load("top,height");
-  await context.sync();
-  return blank.top + blank.height;
-};
-
-const shapeObstacleBands = async (
-  context: Excel.RequestContext,
-  sheet: Excel.Worksheet,
-  shapes: readonly Excel.Shape[],
-  canvasLeft: number,
-  canvasRight: number,
-): Promise<VerticalObstacleBand[]> => {
-  const intersecting = shapes.filter((shape) =>
-    shape.left < canvasRight && shape.left + shape.width > canvasLeft,
-  );
-  const bands: VerticalObstacleBand[] = [];
-  for (const shape of intersecting) {
-    bands.push({
-      top: shape.top,
-      bottom: await bottomAfterBlankRow(context, sheet, shape.top + shape.height),
-    });
+  get bottom(): number {
+    return this.heights.reduce((sum, height) => sum + height, 0);
   }
-  return bands;
-};
 
-interface PendingHeading {
-  heading: ReturnType<typeof buildLayout>["headings"][number];
-  cell: Excel.Range;
-  address: string;
-  ownership?: ManagedHeadingMetadata;
-}
-
-interface PreparedEvidenceReflow {
-  plan: ReturnType<typeof buildLayout>;
-  previousHeadingRanges: Array<{ heading: ManagedHeadingMetadata; range: Excel.Range }>;
-  pendingHeadings: PendingHeading[];
-  adoptedHeaderRange?: Excel.Range;
-}
-
-interface PreparedIncrementalInsertion {
-  newPlacement: ReturnType<typeof buildLayout>["images"][number];
-  movedPlacements: Map<string, Rectangle>;
-  pendingHeadings: PendingHeading[];
-  previousHeadingRanges: Array<{ heading: ManagedHeadingMetadata; range: Excel.Range }>;
-  headingByGroupAndModule: Map<string, ManagedHeadingMetadata>;
-  groupKeyByName: Map<string, string>;
-  metadataUpdates: Set<string>;
-  adoptedHeaderRange?: Excel.Range;
-}
-
-const bandIntersects = (band: VerticalObstacleBand, top: number, height: number): boolean =>
-  top < band.bottom && top + height > band.top;
-
-const prepareIncrementalInsertion = async ({
-  context,
-  sheet,
-  layoutImages,
-  newImageName,
-  existingShapes,
-  metadataByName,
-  anchors,
-  groupOrder,
-  userBands,
-  unmanagedBands,
-  adoptedHeader,
-}: {
-  context: Excel.RequestContext;
-  sheet: Excel.Worksheet;
-  layoutImages: readonly LayoutImage[];
-  newImageName: string;
-  existingShapes: ReadonlyMap<string, Excel.Shape>;
-  metadataByName: Map<string, ManagedShapeMetadata>;
-  anchors: LayoutAnchors;
-  groupOrder?: readonly string[];
-  userBands: readonly VerticalObstacleBand[];
-  unmanagedBands: readonly VerticalObstacleBand[];
-  adoptedHeader?: ExistingHeaderReference;
-}): Promise<PreparedIncrementalInsertion> => {
-  const selectedModules = [...new Set(layoutImages.map((image) => image.moduleId))];
-  const groups = getEvidenceLayoutGroups(selectedModules, layoutImages, groupOrder);
-  const targetGroup = groups.find((group) => group.rows.some((row) => row.some((image) => image.name === newImageName)));
-  if (!targetGroup) throw new ExcelServiceError("Could not resolve the new evidence group.");
-  const probe = buildLayout({
-    selectedModules,
-    images: layoutImages,
-    groupOrder,
-    anchors,
-    requestedBaseTop: 0,
-    obstacles: [],
-  });
-  const probeByName = new Map(probe.images.map((placement) => [placement.name, placement]));
-  const groupKeyByName = new Map(probe.images.map((placement) => [placement.name, placement.groupKey]));
-  const newProbe = probeByName.get(newImageName);
-  if (!newProbe) throw new ExcelServiceError("Could not plan the new evidence image.");
-  const targetNames = new Set(targetGroup.rows.flat().map((image) => image.name));
-  const existingTargetNames = [...targetNames].filter((name) => name !== newImageName && existingShapes.has(name));
-  const existingHeadingByModule = new Map<ModuleId, ManagedHeadingMetadata>();
-  for (const image of targetGroup.rows.flat()) {
-    if (image.name === newImageName) continue;
-    const heading = metadataByName.get(image.name)?.heading;
-    if (heading && !existingHeadingByModule.has(image.moduleId)) existingHeadingByModule.set(image.moduleId, heading);
-  }
-  const headingRanges = [...existingHeadingByModule.entries()].map(([moduleId, heading]) => ({
-    moduleId,
-    heading,
-    range: sheet.getRange(heading.address),
-  }));
-  headingRanges.forEach(({ range }) => range.load("values,formulas,top,height"));
-  if (headingRanges.length > 0) await context.sync();
-  const validHeadingRanges = headingRanges.filter(({ heading, range }) => range.values[0]?.[0] === heading.text);
-  const validHeadingByModule = new Map(
-    validHeadingRanges.map(({ moduleId, heading }) => [moduleId, heading]),
-  );
-  const requiredHeadings = probe.headings.filter((heading) => heading.groupKey === targetGroup.key);
-  const missingHeadings = requiredHeadings.filter((heading) => !validHeadingByModule.has(heading.moduleId));
-  const headingByGroupAndModule = new Map<string, ManagedHeadingMetadata>();
-  validHeadingByModule.forEach((heading, moduleId) => {
-    headingByGroupAndModule.set(`${targetGroup.key}|${moduleId}`, heading);
-  });
-  const movedPlacements = new Map<string, Rectangle>();
-  const pendingSpecifications: Array<{ heading: typeof requiredHeadings[number]; top: number }> = [];
-  const previousHeadingRanges: Array<{ heading: ManagedHeadingMetadata; range: Excel.Range }> = [];
-  const metadataUpdates = new Set<string>([newImageName, ...existingTargetNames]);
-  const obstacles = mergeVerticalObstacleBands([...userBands, ...unmanagedBands]);
-  const maxManagedBottom = Math.max(
-    0,
-    ...[...existingShapes.values()].map((shape) => shape.top + shape.height),
-  );
-
-  const relocateWholeTargetGroup = (): number => {
-    const targetProbeImages = probe.images.filter((placement) => placement.groupKey === targetGroup.key);
-    const targetProbeHeadings = requiredHeadings;
-    const probeTop = Math.min(
-      ...targetProbeImages.map((placement) => placement.top),
-      ...targetProbeHeadings.map((heading) => heading.top),
-    );
-    const probeBottom = Math.max(
-      ...targetProbeImages.map((placement) => placement.top + placement.height),
-      ...targetProbeHeadings.map((heading) => heading.top + heading.height),
-    );
-    const frozenBands = [...existingShapes.entries()]
-      .filter(([name]) => !targetNames.has(name))
-      .map(([, shape]) => ({ top: shape.top, bottom: shape.top + shape.height + LAYOUT_CONFIG.itemGap }));
-    const existingTop = Math.min(
-      ...existingTargetNames.map((name) => existingShapes.get(name)!.top),
-      ...validHeadingRanges.map(({ range }) => range.top),
-    );
-    const requestedTop = Number.isFinite(existingTop) ? existingTop : maxManagedBottom + LAYOUT_CONFIG.groupGap;
-    const baseTop = findFirstAvailableTop(
-      requestedTop,
-      probeBottom - probeTop,
-      [...obstacles, ...frozenBands],
-    );
-    for (const placement of targetProbeImages) {
-      const rectangle = {
-        left: placement.left,
-        top: baseTop + placement.top - probeTop,
-        width: placement.width,
-        height: placement.height,
-      };
-      if (placement.name === newImageName) continue;
-      movedPlacements.set(placement.name, rectangle);
-      metadataUpdates.add(placement.name);
-    }
-    validHeadingRanges.forEach(({ heading, range }) => previousHeadingRanges.push({ heading, range }));
-    targetProbeHeadings.forEach((heading) => pendingSpecifications.push({
-      heading,
-      top: baseTop + heading.top - probeTop,
-    }));
-    return baseTop + newProbe.top - probeTop;
-  };
-
-  let newTop: number;
-  const newRowIndex = targetGroup.rows.findIndex((row) => row.some((image) => image.name === newImageName));
-  const newRow = targetGroup.rows[newRowIndex];
-  const peerNames = newRow.filter((image) => image.name !== newImageName).map((image) => image.name);
-  const existingPeerShapes = peerNames.flatMap((name) => {
-    const shape = existingShapes.get(name);
-    return shape ? [shape] : [];
-  });
-  const headingTop = validHeadingRanges[0]?.range.top;
-  const headingCellHeight = validHeadingRanges[0]?.range.height ?? LAYOUT_CONFIG.headingHeight;
-  const headingBlocked = missingHeadings.length > 0 && (
-    headingTop === undefined || userBands.some((band) => bandIntersects(band, headingTop, headingCellHeight))
-  );
-
-  if (existingTargetNames.length === 0) {
-    const targetProbeImages = probe.images.filter((placement) => placement.groupKey === targetGroup.key);
-    const targetProbeHeadings = requiredHeadings;
-    const probeTop = Math.min(
-      ...targetProbeImages.map((placement) => placement.top),
-      ...targetProbeHeadings.map((heading) => heading.top),
-    );
-    const probeBottom = Math.max(
-      ...targetProbeImages.map((placement) => placement.top + placement.height),
-      ...targetProbeHeadings.map((heading) => heading.top + heading.height),
-    );
-    const frozenBands = [...existingShapes.values()].map((shape) => ({
-      top: shape.top,
-      bottom: shape.top + shape.height + LAYOUT_CONFIG.itemGap,
-    }));
-    const requestedTop = adoptedHeader?.top ?? maxManagedBottom + LAYOUT_CONFIG.groupGap;
-    const baseTop = findFirstAvailableTop(
-      requestedTop,
-      probeBottom - probeTop,
-      [...obstacles, ...frozenBands],
-    );
-    newTop = baseTop + newProbe.top - probeTop;
-    targetProbeHeadings.forEach((heading) => pendingSpecifications.push({
-      heading,
-      top: baseTop + heading.top - probeTop,
-    }));
-  } else if (headingBlocked) {
-    newTop = relocateWholeTargetGroup();
-  } else if (existingPeerShapes.length > 0) {
-    const desiredTop = Math.min(...existingPeerShapes.map((shape) => shape.top));
-    const rowHeight = Math.max(newProbe.height, ...existingPeerShapes.map((shape) => shape.height));
-    const tailNames = new Set(targetGroup.rows.slice(newRowIndex).flat().map((image) => image.name));
-    const frozenBands = [...existingShapes.entries()]
-      .filter(([name]) => !tailNames.has(name))
-      .map(([, shape]) => ({ top: shape.top, bottom: shape.top + shape.height + LAYOUT_CONFIG.itemGap }));
-    const targetBlocked = [...obstacles, ...frozenBands].some((band) => bandIntersects(band, desiredTop, rowHeight));
-    const laterRowTop = targetGroup.rows.slice(newRowIndex + 1)
-      .flatMap((row) => row.flatMap((image) => existingShapes.get(image.name)?.top ?? []))
-      .sort((first, second) => first - second)[0];
-    const tallerOverlap = laterRowTop !== undefined && desiredTop + rowHeight + LAYOUT_CONFIG.itemGap > laterRowTop;
-    if (!targetBlocked && !tallerOverlap) {
-      newTop = desiredTop;
-    } else {
-      let cursor = desiredTop;
-      newTop = desiredTop;
-      for (const row of targetGroup.rows.slice(newRowIndex)) {
-        const rowImages = row.filter((image) => image.name === newImageName || existingShapes.has(image.name));
-        const rowHeightForPlan = Math.max(...rowImages.map((image) =>
-          image.name === newImageName ? newProbe.height : existingShapes.get(image.name)!.height));
-        const rowTop = findFirstAvailableTop(cursor, rowHeightForPlan, [...obstacles, ...frozenBands]);
-        for (const image of rowImages) {
-          if (image.name === newImageName) {
-            newTop = rowTop;
-            continue;
-          }
-          const shape = existingShapes.get(image.name)!;
-          movedPlacements.set(image.name, {
-            left: shape.left,
-            top: rowTop,
-            width: shape.width,
-            height: shape.height,
-          });
-        }
-        cursor = rowTop + rowHeightForPlan + LAYOUT_CONFIG.itemGap;
+  async ensureRows(throughRow: number): Promise<void> {
+    const target = Math.min(MAX_ROW_INDEX + 1, throughRow + 1);
+    while (this.heights.length < target) {
+      const start = this.heights.length;
+      const count = Math.min(ROW_CHUNK, MAX_ROW_INDEX + 1 - start);
+      const range = this.sheet.getRangeByIndexes(start, 0, count, 1);
+      const properties = range.getRowProperties({ rowHidden: true, format: { rowHeight: true } });
+      await this.context.sync();
+      const rows = properties.value ?? [];
+      for (let offset = 0; offset < count; offset += 1) {
+        const row = rows[offset];
+        const height = row?.rowHidden ? 0 : Number(row?.format?.rowHeight ?? 15);
+        this.heights.push(Number.isFinite(height) && height >= 0 ? height : 15);
       }
     }
-    if (missingHeadings.length > 0 && headingTop !== undefined) {
-      missingHeadings.forEach((heading) => pendingSpecifications.push({ heading, top: headingTop }));
-    }
-  } else {
-    newTop = findFirstAvailableTop(
-      maxManagedBottom + LAYOUT_CONFIG.itemGap,
-      newProbe.height,
-      obstacles,
-    );
-    if (missingHeadings.length > 0 && headingTop !== undefined) {
-      missingHeadings.forEach((heading) => pendingSpecifications.push({ heading, top: headingTop }));
-    }
   }
 
-  const pendingHeadings: PendingHeading[] = [];
-  for (const { heading, top } of pendingSpecifications) {
-    const rowIndex = await resolveRowAtTop(context, sheet, top);
-    const columnIndex = EVIDENCE_MODULES[heading.moduleId].placement === "right" ? 5 : 0;
-    const cell = sheet.getRangeByIndexes(rowIndex, columnIndex, 1, 1);
-    cell.load("values,formulas");
-    pendingHeadings.push({
-      heading: { ...heading, top },
-      cell,
-      address: rowAddress(rowIndex, columnIndex),
-    });
-  }
-  if (pendingHeadings.length > 0) await context.sync();
-  for (const pending of pendingHeadings) {
-    const owned = existingHeadingByModule.get(pending.heading.moduleId);
-    if (cellHasContent(pending.cell) && pending.cell.values[0]?.[0] !== owned?.text) {
-      throw new ExcelServiceError(`Heading cell ${pending.address} contains user content.`);
+  async ensureTop(top: number): Promise<void> {
+    while (this.bottom <= top && this.heights.length <= MAX_ROW_INDEX) {
+      await this.ensureRows(this.heights.length + ROW_CHUNK - 1);
     }
-    const isAdopted = adoptedHeader?.rowIndex === Number(pending.address.slice(1)) - 1 &&
-      adoptedHeader.columnIndex === (pending.address.startsWith("F") ? 5 : 0);
-    headingByGroupAndModule.set(`${targetGroup.key}|${pending.heading.moduleId}`, {
-      address: pending.address,
-      text: pending.heading.text,
-      origin: isAdopted ? "adopted" : "generated",
-      columnCount: isAdopted ? adoptedHeader.columnCount : 1,
-      rangeAddress: isAdopted
-        ? `${pending.address}:${String.fromCharCode(65 + adoptedHeader.columnIndex + adoptedHeader.columnCount - 1)}${adoptedHeader.rowIndex + 1}`
-        : pending.address,
-    });
   }
+}
 
-  return {
-    newPlacement: { ...newProbe, top: newTop },
-    movedPlacements,
-    pendingHeadings,
-    previousHeadingRanges,
-    headingByGroupAndModule,
-    groupKeyByName,
-    metadataUpdates,
-    adoptedHeaderRange: adoptedHeader
-      ? sheet.getRangeByIndexes(
-          adoptedHeader.rowIndex,
-          adoptedHeader.columnIndex,
-          1,
-          adoptedHeader.columnCount,
-        )
-      : undefined,
+interface OldHeading {
+  record: ManagedHeadingMetadata;
+  /** Where the heading currently is (may differ from record.address after row inserts). */
+  address: string;
+  rowIndex: number;
+  columnIndex: number;
+  status: "owned" | "edited";
+  /** Formula to write when the heading moves (preserves user edits). */
+  formula: string;
+  displayText: string;
+  clearRange: string;
+}
+
+interface ScopeItem {
+  shape: Excel.Shape;
+  moduleId: ModuleId;
+  sequence: number;
+  metadata: ManagedShapeMetadata;
+}
+
+interface ReflowRequest {
+  scenario: ScenarioContext;
+  testTypeId: TestTypeId;
+  insert?: {
+    moduleId: ModuleId;
+    caption: string;
+    side: GenericSide;
+    image: PendingImage;
+    sourceShape?: WorkbookPictureReference;
   };
-};
+  insertHeader?: { text: string };
+  removeLatest?: boolean;
+  /** undefined: keep stored order; null: reset to chronological; array: apply. */
+  requestedOrder?: readonly string[] | null;
+  adoptedHeader?: ExistingHeaderReference;
+  journal?: boolean;
+}
+
+interface ReflowResult {
+  name: string;
+  groups: EvidenceGroupDescriptor[];
+  hasManualOrder: boolean;
+}
 
 const cellHasContent = (cell: Excel.Range): boolean => {
   const value = cell.values[0]?.[0];
@@ -1379,271 +1254,560 @@ const cellHasContent = (cell: Excel.Range): boolean => {
   return (value !== "" && value != null) || (formula !== "" && formula != null);
 };
 
-const shiftPlanGroups = (
-  plan: ReturnType<typeof buildLayout>,
-  orderedGroupKeys: readonly string[],
-  firstGroupIndex: number,
-  delta: number,
-): void => {
-  if (delta === 0) return;
-  const shifted = new Set(orderedGroupKeys.slice(firstGroupIndex));
-  for (const heading of plan.headings) {
-    if (shifted.has(heading.groupKey)) heading.top += delta;
-  }
-  for (const image of plan.images) {
-    if (shifted.has(image.groupKey)) image.top += delta;
-  }
-};
+const headingFingerprintMatches = (fill: unknown): boolean =>
+  typeof fill === "string" && fill.toUpperCase() === LAYOUT_CONFIG.headingFillColor.toUpperCase();
 
-const prepareEvidenceReflow = async ({
-  context,
-  sheet,
-  testTypeId,
-  layoutImages,
-  previousMetadata,
-  anchors,
-  requestedBaseTop,
-  obstacles,
-  groupOrder,
-  adoptedHeader,
-}: {
-  context: Excel.RequestContext;
-  sheet: Excel.Worksheet;
-  testTypeId: TestTypeId;
-  layoutImages: readonly LayoutImage[];
-  previousMetadata: Iterable<ManagedShapeMetadata>;
-  anchors: LayoutAnchors;
-  requestedBaseTop: number;
-  obstacles: readonly Rectangle[];
-  groupOrder?: readonly string[];
-  adoptedHeader?: ExistingHeaderReference;
-}): Promise<PreparedEvidenceReflow> => {
-  const previousHeadings = new Map<string, ManagedHeadingMetadata>();
-  for (const metadata of previousMetadata) {
-    if (metadata.heading) previousHeadings.set(metadata.heading.address, metadata.heading);
-  }
-  const previousHeadingRanges = [...previousHeadings.values()].map((heading) => ({
-    heading,
-    range: sheet.getRange(heading.address),
-  }));
-  previousHeadingRanges.forEach(({ range }) => range.load("values,formulas"));
-  if (previousHeadingRanges.length > 0) await context.sync();
+const runReflow = async (
+  context: Excel.RequestContext,
+  request: ReflowRequest,
+): Promise<ReflowResult & { createdName?: string }> => {
+  const { scenario, testTypeId } = request;
+  const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
+  const shapes = sheet.shapes;
+  const leftRange = sheet.getRange(LAYOUT_CONFIG.leftAnchorRange);
+  const rightRange = sheet.getRange(LAYOUT_CONFIG.rightAnchorRange);
+  const fullRange = sheet.getRange(LAYOUT_CONFIG.fullAnchorRange);
+  const usedRange = sheet.getRange("A:I").getUsedRangeOrNullObject(true);
+  const scope = arrangementScope(scenario, testTypeId);
+  const { store: groupOrderStore, order: storedOrder } = await loadGroupOrder(context, scope);
+  const headerStore = await loadHeaderOnlyStore(context);
+  const sourcePicture = request.insert?.sourceShape
+    ? context.workbook.worksheets
+        .getItem(request.insert.sourceShape.worksheetId)
+        .shapes.getItem(request.insert.sourceShape.shapeId)
+    : undefined;
+  const adoptedHeaderRange = request.adoptedHeader
+    ? sheet.getRangeByIndexes(
+        request.adoptedHeader.rowIndex,
+        request.adoptedHeader.columnIndex,
+        1,
+        request.adoptedHeader.columnCount,
+      )
+    : undefined;
+  shapes.load("items/id,items/name,items/type,items/left,items/top,items/width,items/height,items/altTextDescription");
+  leftRange.load("left,width");
+  rightRange.load("left,width");
+  fullRange.load("left,width");
+  usedRange.load("rowIndex,rowCount");
+  sourcePicture?.load("type,width,height");
+  adoptedHeaderRange?.load("text,values,formulas");
+  await context.sync();
 
-  const reusableHeadings = new Map<string, ManagedHeadingMetadata>();
-  for (const { heading, range } of previousHeadingRanges) {
-    if (range.values[0]?.[0] === heading.text) reusableHeadings.set(heading.address, heading);
+  if (sourcePicture && sourcePicture.type !== "Image") {
+    throw new ExcelServiceError("Selected Excel shape is not a picture.");
   }
-  if (adoptedHeader) {
-    reusableHeadings.set(
-      `${adoptedHeader.columnIndex === 5 ? "F" : "A"}${adoptedHeader.rowIndex + 1}`,
-      { address: adoptedHeader.address, text: adoptedHeader.text },
-    );
+  const adoptedHeader = request.adoptedHeader;
+  if (adoptedHeader && request.insert) {
+    const expectedColumn = EVIDENCE_MODULES[request.insert.moduleId].placement === "right" ? 5 : 0;
+    const currentText = adoptedHeaderRange?.text.flat().map((value) => value.trim()).find(Boolean) ?? "";
+    if (
+      adoptedHeader.worksheetName !== scenario.worksheetName ||
+      adoptedHeader.columnIndex !== expectedColumn ||
+      currentText !== adoptedHeader.text
+    ) {
+      throw new ExcelServiceError("The selected existing header changed or no longer matches this evidence type.");
+    }
   }
 
-  const plan = buildLayout({
-    selectedModules: [...new Set(layoutImages.map((image) => image.moduleId))],
-    images: layoutImages,
-    groupOrder,
-    anchors,
-    requestedBaseTop,
-    obstacles,
+  const anchors = anchorsFromRanges(leftRange, rightRange, fullRange);
+  const targetScenarioKey = scenarioKey(scenario.scenarioId);
+  const scopeItems: ScopeItem[] = [];
+  for (const shape of shapes.items) {
+    const parsed = parseImageShapeName(shape.name);
+    if (parsed?.scenarioKey !== targetScenarioKey) continue;
+    const metadata = parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
+    if (metadata.testTypeId !== testTypeId) continue;
+    scopeItems.push({ shape, moduleId: parsed.moduleId, sequence: parsed.sequence, metadata });
+  }
+  let headerEntries = headerEntriesFor(headerStore, scope);
+  if (request.journal && scopeItems.length === 0 && headerEntries.length === 0) {
+    throw new ExcelServiceError("No evidence exists to arrange.");
+  }
+
+  // ----- Operation -----
+  let removedItem: ScopeItem | undefined;
+  let removedHeader: HeaderOnlyEntry | undefined;
+  let resultName = "";
+  if (request.removeLatest) {
+    const latestImage = [...scopeItems].sort((first, second) => second.sequence - first.sequence)[0];
+    const latestHeader = [...headerEntries].sort((first, second) => second.sequence - first.sequence)[0];
+    if (!latestImage && !latestHeader) {
+      throw new ExcelServiceError("No add-in-created evidence exists for this scenario.");
+    }
+    if (latestHeader && (!latestImage || latestHeader.sequence > latestImage.sequence)) {
+      removedHeader = latestHeader;
+      resultName = `header "${latestHeader.text}"`;
+    } else {
+      removedItem = latestImage;
+      resultName = latestImage.shape.name;
+    }
+  }
+
+  const usedSequences = [
+    ...shapes.items.flatMap((shape) => {
+      const parsed = parseImageShapeName(shape.name);
+      return parsed?.scenarioKey === targetScenarioKey ? [parsed.sequence] : [];
+    }),
+    ...headerSequencesForScenario(headerStore, scenario.worksheetName, scenario.scenarioId),
+  ];
+  const nextSequence = Math.max(0, ...usedSequences) + 1;
+
+  const layoutImages: LayoutImage[] = [];
+  const metadataByName = new Map<string, ManagedShapeMetadata>();
+  for (const item of scopeItems) {
+    if (item === removedItem) continue;
+    metadataByName.set(item.shape.name, item.metadata);
+    layoutImages.push({
+      name: item.shape.name,
+      moduleId: item.moduleId,
+      sequence: item.sequence,
+      naturalWidth: item.shape.width,
+      naturalHeight: item.shape.height,
+      caption: item.metadata.caption,
+      side: item.metadata.side,
+      genericGroupId: item.metadata.genericGroupId,
+      genericGroupHeader: item.metadata.genericGroupHeader,
+      preserveSize: Boolean(item.metadata.conversionId),
+    });
+  }
+  if (removedHeader) headerEntries = headerEntries.filter((entry) => entry !== removedHeader);
+  if (request.insertHeader) {
+    const text = request.insertHeader.text;
+    const existingGroup = [...metadataByName.values()].some(
+      (metadata) => metadata.genericGroupHeader === text,
+    ) || headerEntries.some((entry) => entry.text === text) ||
+      layoutImages.some((image) => image.moduleId === "GENERIC_SCREENSHOT" && image.caption === text);
+    if (existingGroup) {
+      throw new ExcelServiceError(`Header "${text}" already exists on this sheet. New screenshots with this Header join it.`);
+    }
+    headerEntries = [...headerEntries, { ...scope, sequence: nextSequence, text }];
+    resultName = `header "${text}"`;
+  }
+  const headerNameToEntry = new Map<string, HeaderOnlyEntry>();
+  for (const entry of headerEntries) {
+    const name = headerOnlyName(entry.sequence);
+    headerNameToEntry.set(name, entry);
+    metadataByName.set(name, {
+      version: MANAGED_METADATA_VERSION,
+      testTypeId,
+      caption: entry.text,
+      side: "left",
+      genericGroupId: headerOnlyGroupId(entry.sequence),
+      genericGroupHeader: entry.text,
+      heading: entry.address ? { address: entry.address, text: entry.text, origin: "generated" } : undefined,
+    });
+    layoutImages.push({
+      name,
+      moduleId: "GENERIC_SCREENSHOT",
+      sequence: entry.sequence,
+      naturalWidth: 1,
+      naturalHeight: 1,
+      caption: entry.text,
+      side: "left",
+      genericGroupId: headerOnlyGroupId(entry.sequence),
+      genericGroupHeader: entry.text,
+      headerOnly: true,
+    });
+  }
+
+  let createdName: string | undefined;
+  if (request.insert) {
+    const { moduleId, caption, side, image } = request.insert;
+    createdName = imageShapeName(scenario.scenarioId, moduleId, nextSequence);
+    resultName = createdName;
+    layoutImages.push({
+      name: createdName,
+      moduleId,
+      sequence: nextSequence,
+      naturalWidth: sourcePicture?.width ?? image.width * 0.75,
+      naturalHeight: sourcePicture?.height ?? image.height * 0.75,
+      caption,
+      side,
+    });
+    metadataByName.set(createdName, {
+      version: MANAGED_METADATA_VERSION,
+      testTypeId,
+      caption,
+      side: moduleId === "GENERIC_SCREENSHOT" ? side : undefined,
+    });
+  }
+  resolveGenericGroups(layoutImages, metadataByName, createdName);
+
+  const selectedModules = [...new Set(layoutImages.map((image) => image.moduleId))];
+  let groupOrder: string[] = request.requestedOrder === null
+    ? []
+    : request.requestedOrder
+      ? [...request.requestedOrder]
+      : storedOrder;
+  const groups = () => getEvidenceLayoutGroups(selectedModules, layoutImages, groupOrder);
+  const groupKeyByName = new Map<string, string>();
+  for (const group of groups()) {
+    for (const image of [...group.rows.flat(), ...group.headerOnlyItems]) groupKeyByName.set(image.name, group.key);
+  }
+
+  // ----- Row metrics -----
+  const metrics = new WorksheetRowMetrics(context, sheet);
+  const allBottoms = shapes.items.map((shape) => shape.top + shape.height);
+  const usedLastRow = usedRange.isNullObject ? 0 : usedRange.rowIndex + usedRange.rowCount;
+  await metrics.ensureRows(Math.max(usedLastRow, adoptedHeader?.rowIndex ?? 0) + 200);
+  await metrics.ensureTop(Math.max(0, ...allBottoms) + 1);
+
+  // ----- Old headings and ownership -----
+  const oldRecords: Array<{ record: ManagedHeadingMetadata; ownerNames: string[]; moduleId: ModuleId }> = [];
+  const recordByAddress = new Map<string, (typeof oldRecords)[number]>();
+  const addRecord = (record: ManagedHeadingMetadata | undefined, ownerName: string, moduleId: ModuleId) => {
+    if (!record) return;
+    const existing = recordByAddress.get(record.address);
+    if (existing) {
+      existing.ownerNames.push(ownerName);
+      return;
+    }
+    const entry = { record, ownerNames: [ownerName], moduleId };
+    recordByAddress.set(record.address, entry);
+    oldRecords.push(entry);
+  };
+  for (const item of scopeItems) addRecord(item.metadata.heading, item.shape.name, item.moduleId);
+  for (const entry of headerEntriesFor(headerStore, scope)) {
+    if (entry.address) addRecord({ address: entry.address, text: entry.text, origin: "generated" }, headerOnlyName(entry.sequence), "GENERIC_SCREENSHOT");
+  }
+  if (adoptedHeader && createdName) {
+    addRecord({
+      address: rowAddress(adoptedHeader.rowIndex, adoptedHeader.columnIndex),
+      text: adoptedHeader.text,
+      origin: "adopted",
+      columnCount: adoptedHeader.columnCount,
+      rangeAddress: `${rowAddress(adoptedHeader.rowIndex, adoptedHeader.columnIndex)}:${String.fromCharCode(65 + adoptedHeader.columnIndex + adoptedHeader.columnCount - 1)}${adoptedHeader.rowIndex + 1}`,
+    }, createdName, request.insert!.moduleId);
+  }
+
+  const shapeByName = new Map(shapes.items.map((shape) => [shape.name, shape]));
+  const grid0 = metrics.grid;
+  // Older add-in versions wrote headings without recording their address. Recognize such a
+  // heading when it sits directly above its group's first picture with the expected text.
+  const legacyHeadingProbes: Array<{ name: string; moduleId: ModuleId; text: string; rowIndex: number }> = [];
+  for (const item of scopeItems) {
+    if (item.metadata.heading || item === removedItem || !hasManagedHeading(item.moduleId, item.metadata)) continue;
+    const text = item.moduleId === "GENERIC_SCREENSHOT"
+      ? item.metadata.genericGroupHeader ?? item.metadata.caption
+      : EVIDENCE_MODULES[item.moduleId].headingText;
+    if (!text) continue;
+    try {
+      const rowIndex = grid0.rowAt(item.shape.top) - 1;
+      if (rowIndex >= 0) legacyHeadingProbes.push({ name: item.shape.name, moduleId: item.moduleId, text, rowIndex });
+    } catch {
+      // Grid covers every shape; skip defensively.
+    }
+  }
+  for (const probe of legacyHeadingProbes) {
+    const columnIndex = probe.moduleId !== "GENERIC_SCREENSHOT" && EVIDENCE_MODULES[probe.moduleId].placement === "right" ? 5 : 0;
+    addRecord({ address: rowAddress(probe.rowIndex, columnIndex), text: probe.text, origin: "generated" }, probe.name, probe.moduleId);
+  }
+  const probeCells = oldRecords.map(({ record, ownerNames }) => {
+    const parsedAddress = parseCellAddress(record.address);
+    const columnIndex = parsedAddress?.columnIndex === 5 ? 5 : 0;
+    const candidates: number[] = [];
+    if (parsedAddress) candidates.push(parsedAddress.rowIndex);
+    // Rows inserted above evidence move pictures and cells together; look directly above the
+    // owner picture too so a shifted heading is still recognized as ours.
+    const ownerTops = ownerNames.flatMap((name) => {
+      const shape = shapeByName.get(name);
+      return shape && name !== removedItem?.shape.name ? [shape.top] : [];
+    });
+    if (ownerTops.length > 0) {
+      try {
+        const aboveRow = grid0.rowAt(Math.min(...ownerTops)) - 1;
+        if (aboveRow >= 0 && !candidates.includes(aboveRow)) candidates.push(aboveRow);
+      } catch {
+        // Grid always covers shape tops; ignore defensive failures.
+      }
+    }
+    return candidates.map((rowIndex) => {
+      const cell = sheet.getRangeByIndexes(rowIndex, columnIndex, 1, 1);
+      cell.load("values,formulas,text,format/fill/color");
+      return { rowIndex, columnIndex, cell };
+    });
   });
-  const groupTop = new Map<string, number>();
-  for (const heading of plan.headings) {
-    groupTop.set(heading.groupKey, Math.min(groupTop.get(heading.groupKey) ?? Number.POSITIVE_INFINITY, heading.top));
-  }
-  for (const image of plan.images) {
-    groupTop.set(image.groupKey, Math.min(groupTop.get(image.groupKey) ?? Number.POSITIVE_INFINITY, image.top));
-  }
-  const orderedGroupKeys = [...groupTop.entries()]
-    .sort((first, second) => first[1] - second[1])
-    .map(([groupKey]) => groupKey);
+  if (probeCells.length > 0) await context.sync();
 
-  for (let groupIndex = 0; groupIndex < orderedGroupKeys.length; groupIndex += 1) {
-    const groupKey = orderedGroupKeys[groupIndex];
-    const headings = plan.headings.filter((heading) => heading.groupKey === groupKey);
-    if (headings.length === 0) continue;
-    const targetTop = Math.min(...headings.map((heading) => heading.top));
-    let rowIndex = await resolveRowAtTop(context, sheet, targetTop);
-    const requiredColumns = new Set<number>();
-    for (const heading of headings) {
-      const start = EVIDENCE_MODULES[heading.moduleId].placement === "right" ? 5 : 0;
-      for (let columnIndex = start; columnIndex < start + 4; columnIndex += 1) requiredColumns.add(columnIndex);
-    }
+  const oldHeadings: OldHeading[] = [];
+  oldRecords.forEach(({ record }, index) => {
+    const probes = probeCells[index];
+    const exact = probes.find(({ cell }) => cell.values[0]?.[0] === record.text);
+    const edited = probes.find(({ cell }, probeIndex) =>
+      probeIndex === 0 &&
+      cellHasContent(cell) &&
+      headingFingerprintMatches(cell.format?.fill?.color));
+    const found = exact ?? edited;
+    if (!found) return;
+    const address = rowAddress(found.rowIndex, found.columnIndex);
+    const columnCount = record.columnCount ?? 1;
+    oldHeadings.push({
+      record,
+      address,
+      rowIndex: found.rowIndex,
+      columnIndex: found.columnIndex,
+      status: exact ? "owned" : "edited",
+      formula: (() => {
+        const rawFormula = found.cell.formulas[0]?.[0];
+        if (!exact && typeof rawFormula === "string" && rawFormula.startsWith("=")) return rawFormula;
+        return toLiteralCellFormula(exact ? record.text : String(found.cell.values[0]?.[0] ?? record.text));
+      })(),
+      displayText: exact
+        ? record.text
+        : String(found.cell.text?.[0]?.[0] ?? found.cell.values[0]?.[0] ?? record.text),
+      clearRange: columnCount > 1
+        ? `${address}:${String.fromCharCode(65 + found.columnIndex + columnCount - 1)}${found.rowIndex + 1}`
+        : address,
+    });
+  });
+  const ownedCellAddresses = new Set(oldHeadings.map((heading) => heading.address));
 
-    while (rowIndex < 1_048_576) {
-      const cells = [...requiredColumns].map((columnIndex) => ({
-        columnIndex,
-        range: sheet.getRangeByIndexes(rowIndex, columnIndex, 1, 1),
-      }));
-      cells.forEach(({ range }) => range.load("values,formulas"));
+  // ----- Protected rows (user content) -----
+  const protectedRows = new Set<number>();
+  let lastContentRow = -1;
+  if (!usedRange.isNullObject && usedRange.rowCount > 0) {
+    const firstRow = usedRange.rowIndex;
+    const finalRow = Math.min(MAX_ROW_INDEX + 1, firstRow + usedRange.rowCount);
+    for (let start = firstRow; start < finalRow; start += CELL_SCAN_CHUNK) {
+      const count = Math.min(CELL_SCAN_CHUNK, finalRow - start);
+      const chunk = sheet.getRangeByIndexes(start, 0, count, 9);
+      chunk.load("values,formulas");
       await context.sync();
-      const rowIsAvailable = cells.every(({ columnIndex, range }) => {
-        if (!cellHasContent(range)) return true;
-        if (columnIndex !== 0 && columnIndex !== 5) return false;
-        const address = `${columnIndex === 5 ? "F" : "A"}${rowIndex + 1}`;
-        return reusableHeadings.get(address)?.text === range.values[0]?.[0];
-      });
-      if (rowIsAvailable) break;
-      rowIndex += 1;
+      for (let offset = 0; offset < count; offset += 1) {
+        const rowIndex = start + offset;
+        for (let columnIndex = 0; columnIndex < 9; columnIndex += 1) {
+          if (!rangeCellHasContent(chunk.values[offset]?.[columnIndex], chunk.formulas[offset]?.[columnIndex])) continue;
+          if (ownedCellAddresses.has(`${String.fromCharCode(65 + columnIndex)}${rowIndex + 1}`)) continue;
+          protectedRows.add(rowIndex);
+          lastContentRow = Math.max(lastContentRow, rowIndex);
+          break;
+        }
+      }
     }
-    if (rowIndex >= 1_048_576) {
-      throw new ExcelServiceError("No empty worksheet row is available for the evidence header.");
-    }
-    const rowAnchor = sheet.getRangeByIndexes(rowIndex, 0, 1, 1);
-    rowAnchor.load("top");
-    await context.sync();
-    shiftPlanGroups(plan, orderedGroupKeys, groupIndex, rowAnchor.top - targetTop);
+  }
+  const canvasLeft = anchors.left.left;
+  const canvasRight = anchors.right.left + anchors.right.width;
+  const scopeNames = new Set(scopeItems.map((item) => item.shape.name));
+  const grid1 = metrics.grid;
+  const protectedBands: PointBand[] = [];
+  for (const shape of shapes.items) {
+    if (scopeNames.has(shape.name)) continue;
+    if (request.insert?.sourceShape && shape.id === request.insert.sourceShape.shapeId) continue;
+    if (isManagedShapeName(shape.name) && !parseImageShapeName(shape.name)) continue;
+    if (!(shape.left < canvasRight && shape.left + shape.width > canvasLeft)) continue;
+    if (shape.width <= 0 || shape.height <= 0) continue;
+    protectedBands.push({ top: shape.top, bottom: shape.top + shape.height });
+    lastContentRow = Math.max(lastContentRow, grid1.lastRowCovering(shape.top, shape.top + shape.height));
   }
 
-  const headingRows = new Map<number, number>();
-  const pendingHeadings: PendingHeading[] = [];
-  for (const heading of plan.headings) {
-    let rowIndex = headingRows.get(heading.top);
-    if (rowIndex === undefined) {
-      rowIndex = await resolveRowAtTop(context, sheet, heading.top);
-      headingRows.set(heading.top, rowIndex);
+  // ----- Where the managed block starts -----
+  const existingRows: number[] = [
+    ...scopeItems.map((item) => grid1.rowAt(item.shape.top)),
+    ...oldHeadings.map((heading) => heading.rowIndex),
+  ];
+  let startRow = existingRows.length > 0
+    ? Math.min(...existingRows)
+    : lastContentRow >= 0
+      ? lastContentRow + 1 + DEFAULT_FLOW_SPACING.protectedGap
+      : 0;
+  if (adoptedHeader && createdName) {
+    startRow = Math.min(startRow, adoptedHeader.rowIndex);
+    // Order the new group by where its adopted header sits among existing groups.
+    const existingTopByGroup = new Map<string, number>();
+    for (const item of scopeItems) {
+      const key = groupKeyByName.get(item.shape.name);
+      if (key) existingTopByGroup.set(key, Math.min(existingTopByGroup.get(key) ?? Infinity, item.shape.top));
     }
-    const columnIndex = EVIDENCE_MODULES[heading.moduleId].placement === "right" ? 5 : 0;
-    const cell = sheet.getRangeByIndexes(rowIndex, columnIndex, 1, 1);
-    const address = `${columnIndex === 5 ? "F" : "A"}${rowIndex + 1}`;
-    cell.load("values,formulas");
-    pendingHeadings.push({ heading, cell, address, ownership: reusableHeadings.get(address) });
+    const createdKey = groupKeyByName.get(createdName);
+    const current = groups();
+    const position = new Map(current.map((group, index) => [group.key, index]));
+    const topOf = (key: string) => existingTopByGroup.get(key) ??
+      (key === createdKey ? grid1.top(adoptedHeader.rowIndex) : Infinity);
+    groupOrder = current.map((group) => group.key)
+      .sort((first, second) => topOf(first) - topOf(second) || (position.get(first)! - position.get(second)!));
   }
-  if (pendingHeadings.length > 0) await context.sync();
-  for (const { cell, address } of pendingHeadings) {
-    const value = cell.values[0]?.[0];
-    const previousHeading = reusableHeadings.get(address);
-    const isOwnedHeading = previousHeading && value === previousHeading.text;
-    if (cellHasContent(cell) && !isOwnedHeading) {
+
+  // ----- Plan (load more rows on demand) -----
+  const sizeOverrides = new Map<string, { width: number; height: number }>();
+  for (const image of layoutImages) {
+    if (image.preserveSize) sizeOverrides.set(image.name, { width: image.naturalWidth, height: image.naturalHeight });
+  }
+  const orderedGroups = groups();
+  let plan: FlowPlan | undefined;
+  for (let attempt = 0; attempt < 50 && !plan; attempt += 1) {
+    try {
+      plan = planFlowLayout({
+        groups: orderedGroups,
+        anchors,
+        startRow,
+        protectedRows,
+        protectedBands,
+        grid: metrics.grid,
+        sizeOverrides,
+      });
+    } catch (error) {
+      if (!(error instanceof RowGridExhaustedError)) throw error;
+      await metrics.ensureRows(Math.max(error.neededRow + 500, metrics.loaded * 2));
+    }
+  }
+  if (!plan) throw new ExcelServiceError("Could not plan evidence layout.");
+
+  // ----- Heading destinations -----
+  const oldHeadingByGroupModule = new Map<string, OldHeading>();
+  for (const heading of oldHeadings) {
+    const recordEntry = oldRecords.find(({ record }) => record === heading.record);
+    if (!recordEntry) continue;
+    for (const ownerName of recordEntry.ownerNames) {
+      const key = groupKeyByName.get(ownerName);
+      if (!key) continue;
+      const mapKey = `${key}|${recordEntry.moduleId}`;
+      if (!oldHeadingByGroupModule.has(mapKey)) oldHeadingByGroupModule.set(mapKey, heading);
+    }
+  }
+  const destinationCells = plan.headings.map((heading) => {
+    const cell = sheet.getRangeByIndexes(heading.row, heading.columnIndex, 1, 1);
+    cell.load("values,formulas");
+    return { heading, cell, address: rowAddress(heading.row, heading.columnIndex) };
+  });
+  if (destinationCells.length > 0) await context.sync();
+  for (const { cell, address } of destinationCells) {
+    if (cellHasContent(cell) && !ownedCellAddresses.has(address)) {
       throw new ExcelServiceError(`Heading cell ${address} contains user content.`);
     }
   }
-  return {
-    plan,
-    previousHeadingRanges,
-    pendingHeadings,
-    adoptedHeaderRange: adoptedHeader
-      ? sheet.getRangeByIndexes(
-          adoptedHeader.rowIndex,
-          adoptedHeader.columnIndex,
-          1,
-          adoptedHeader.columnCount,
-        )
-      : undefined,
-  };
-};
 
-const applyEvidenceReflow = ({
-  prepared,
-  shapeByName,
-  layoutImages,
-  metadataByName,
-  testTypeId,
-}: {
-  prepared: PreparedEvidenceReflow;
-  shapeByName: Map<string, Excel.Shape>;
-  layoutImages: readonly LayoutImage[];
-  metadataByName: Map<string, ManagedShapeMetadata>;
-  testTypeId: TestTypeId;
-}): void => {
-  for (const { heading, range } of prepared.previousHeadingRanges) {
-    if (heading.origin !== "adopted" && range.values[0]?.[0] === heading.text) range.clear("All");
-  }
-  const headingByGroupAndModule = new Map<string, ManagedHeadingMetadata>();
-  for (const { heading, cell, address, ownership } of prepared.pendingHeadings) {
-    cell.formulas = [[toLiteralCellFormula(heading.text)]];
-    cell.format.fill.color = LAYOUT_CONFIG.headingFillColor;
-    cell.format.font.bold = true;
-    cell.format.font.color = LAYOUT_CONFIG.headingFontColor;
-    headingByGroupAndModule.set(
-      `${heading.groupKey}|${heading.moduleId}`,
-      ownership?.origin === "adopted"
-        ? ownership
-        : { address, text: heading.text, origin: "generated", columnCount: 1, rangeAddress: address },
-    );
-  }
-  const imageByName = new Map(layoutImages.map((image) => [image.name, image]));
-  for (const placement of prepared.plan.images) {
-    const shape = shapeByName.get(placement.name);
-    const layoutImage = imageByName.get(placement.name);
-    const metadata = metadataByName.get(placement.name);
-    if (!shape || !layoutImage || !metadata) {
-      throw new ExcelServiceError(`Managed image "${placement.name}" is missing.`);
-    }
-    shape.lockAspectRatio = false;
-    setShapeRectangle(shape, placement);
-    shape.lockAspectRatio = true;
-    shape.altTextDescription = JSON.stringify({
-      version: MANAGED_METADATA_VERSION,
+  if (request.journal) {
+    context.workbook.settings.add(ARRANGEMENT_JOURNAL_KEY, {
+      version: 1,
+      worksheetName: scenario.worksheetName,
+      scenarioId: scenario.scenarioId,
       testTypeId,
-      caption: layoutImage.caption,
-      side: placement.moduleId === "GENERIC_SCREENSHOT" ? layoutImage.side ?? "left" : undefined,
-      genericGroupId: layoutImage.genericGroupId,
-      genericGroupHeader: layoutImage.genericGroupHeader,
-      heading: headingByGroupAndModule.get(`${placement.groupKey}|${placement.moduleId}`),
-    } satisfies ManagedShapeMetadata);
+      requestedOrder: request.requestedOrder ? [...request.requestedOrder] : null,
+    } satisfies ArrangementJournal);
+    await context.sync();
   }
-};
 
-const applyIncrementalInsertion = ({
-  prepared,
-  newShape,
-  shapeByName,
-  layoutImages,
-  metadataByName,
-  testTypeId,
-}: {
-  prepared: PreparedIncrementalInsertion;
-  newShape: Excel.Shape;
-  shapeByName: Map<string, Excel.Shape>;
-  layoutImages: readonly LayoutImage[];
-  metadataByName: Map<string, ManagedShapeMetadata>;
-  testTypeId: TestTypeId;
-}): void => {
-  for (const { heading, range } of prepared.previousHeadingRanges) {
-    if (heading.origin !== "adopted" && range.values[0]?.[0] === heading.text) range.clear("All");
+  // ----- Apply -----
+  if (createdName && request.insert) {
+    const newShape = sourcePicture ? sourcePicture.copyTo(sheet) : shapes.addImage(request.insert.image.base64);
+    newShape.name = createdName;
+    newShape.altTextTitle = EVIDENCE_MODULES[request.insert.moduleId].displayName;
+    shapeByName.set(createdName, newShape);
   }
-  for (const { heading, cell, address } of prepared.pendingHeadings) {
-    cell.formulas = [[toLiteralCellFormula(heading.text)]];
+  if (removedItem) {
+    removedItem.shape.delete();
+    const legacyCaption = shapes.getItemOrNullObject(
+      captionShapeName(scenario.scenarioId, removedItem.moduleId, removedItem.sequence),
+    );
+    legacyCaption.load("name");
+    await context.sync();
+    if (!legacyCaption.isNullObject) legacyCaption.delete();
+  }
+  if (testTypeId === "SOA") {
+    for (const shape of shapes.items) {
+      if (shape.name.startsWith(`EVH__${targetScenarioKey}__`) || shape.name.startsWith(`EVC__${targetScenarioKey}__`)) {
+        shape.delete();
+      }
+    }
+  }
+
+  const headingByGroupModule = new Map<string, ManagedHeadingMetadata>();
+  const destinationAddresses = new Set(destinationCells.map(({ address }) => address));
+  for (const { heading, cell, address } of destinationCells) {
+    const mapKey = `${heading.groupKey}|${heading.moduleId}`;
+    const previous = oldHeadingByGroupModule.get(mapKey);
+    const formula = previous ? previous.formula : toLiteralCellFormula(heading.text);
+    cell.formulas = [[formula]];
     cell.format.fill.color = LAYOUT_CONFIG.headingFillColor;
     cell.format.font.bold = true;
     cell.format.font.color = LAYOUT_CONFIG.headingFontColor;
-    prepared.headingByGroupAndModule.set(`${heading.groupKey}|${heading.moduleId}`, {
+    headingByGroupModule.set(mapKey, {
       address,
-      text: heading.text,
+      text: previous ? previous.displayText : heading.text,
+      origin: previous?.record.origin === "adopted" ? "adopted" : "generated",
+      columnCount: 1,
+      rangeAddress: address,
+      formula: previous?.status === "edited" ? previous.formula : undefined,
     });
   }
-  for (const [name, rectangle] of prepared.movedPlacements) {
-    const shape = shapeByName.get(name);
-    if (!shape) throw new ExcelServiceError(`Managed image "${name}" is missing.`);
-    shape.lockAspectRatio = false;
-    setShapeRectangle(shape, rectangle);
-    shape.lockAspectRatio = true;
+  const liveGroupKeys = new Set(plan.headings.map((heading) => heading.groupKey));
+  for (const heading of oldHeadings) {
+    if (destinationAddresses.has(heading.address)) continue;
+    const recordEntry = oldRecords.find(({ record }) => record === heading.record);
+    const groupStillExists = Boolean(recordEntry?.ownerNames.some((name) => {
+      const key = groupKeyByName.get(name);
+      return key !== undefined && liveGroupKeys.has(key);
+    }));
+    // A header the user wrote or edited is only cleared when its group moved it elsewhere.
+    const userOwned = heading.status === "edited" || heading.record.origin === "adopted";
+    if (userOwned && !groupStillExists) continue;
+    sheet.getRange(heading.clearRange).clear("All");
   }
-  newShape.lockAspectRatio = false;
-  setShapeRectangle(newShape, prepared.newPlacement);
-  newShape.lockAspectRatio = true;
 
-  const imageByName = new Map(layoutImages.map((layoutImage) => [layoutImage.name, layoutImage]));
-  for (const name of prepared.metadataUpdates) {
-    const shape = name === prepared.newPlacement.name ? newShape : shapeByName.get(name);
-    const layoutImage = imageByName.get(name);
-    const metadata = metadataByName.get(name);
-    const groupKey = prepared.groupKeyByName.get(name);
-    if (!shape || !layoutImage || !metadata || !groupKey) {
-      throw new ExcelServiceError(`Managed image "${name}" is missing.`);
-    }
+  const placementByName = new Map(plan.images.map((placement) => [placement.name, placement]));
+  for (const image of layoutImages) {
+    if (image.headerOnly) continue;
+    const shape = shapeByName.get(image.name);
+    const placement = placementByName.get(image.name);
+    const metadata = metadataByName.get(image.name);
+    if (!shape || !placement || !metadata) throw new ExcelServiceError(`Managed image "${image.name}" is missing.`);
+    shape.lockAspectRatio = false;
+    shape.left = placement.left;
+    shape.top = placement.top;
+    shape.width = placement.width;
+    shape.height = placement.height;
+    shape.lockAspectRatio = true;
+    // Move with rows but never stretch when the tester resizes a row.
+    shape.placement = "OneCell";
     shape.altTextDescription = JSON.stringify({
       version: MANAGED_METADATA_VERSION,
       testTypeId,
-      caption: layoutImage.caption,
-      side: layoutImage.moduleId === "GENERIC_SCREENSHOT" ? layoutImage.side ?? "left" : undefined,
-      genericGroupId: layoutImage.genericGroupId,
-      genericGroupHeader: layoutImage.genericGroupHeader,
-      heading: prepared.headingByGroupAndModule.get(`${groupKey}|${layoutImage.moduleId}`),
+      caption: image.caption,
+      side: image.moduleId === "GENERIC_SCREENSHOT" ? image.side ?? "left" : undefined,
+      genericGroupId: image.genericGroupId,
+      genericGroupHeader: image.genericGroupHeader,
+      heading: headingByGroupModule.get(`${placement.groupKey}|${image.moduleId}`),
+      conversionId: metadata.conversionId,
+      sourceShapeId: metadata.sourceShapeId,
+      conversionKind: metadata.conversionKind,
+      unitId: metadata.unitId,
     } satisfies ManagedShapeMetadata);
   }
+
+  const storedHeaders = headerEntries.map((entry) => {
+    const key = groupKeyByName.get(headerOnlyName(entry.sequence));
+    const heading = key ? headingByGroupModule.get(`${key}|GENERIC_SCREENSHOT`) : undefined;
+    return { ...entry, address: heading?.address };
+  });
+  if (request.insertHeader || removedHeader || headerEntries.length > 0) {
+    saveHeaderOnlyStore(context, headerStore, scope, storedHeaders);
+  }
+
+  const finalGroups = getEvidenceGroups(selectedModules, layoutImages, groupOrder);
+  const manualOrder = request.requestedOrder === null
+    ? null
+    : request.requestedOrder !== undefined || storedOrder.length > 0 || Boolean(adoptedHeader && createdName)
+      ? finalGroups.map((group) => group.key)
+      : undefined;
+  if (manualOrder !== undefined) saveGroupOrder(context, groupOrderStore, scope, manualOrder);
+  if (request.journal) context.workbook.settings.add(ARRANGEMENT_JOURNAL_KEY, null);
+  await context.sync();
+
+  if (sourcePicture) {
+    try {
+      sourcePicture.delete();
+      await context.sync();
+    } catch {
+      // The managed copy is already inserted; keep the temporary picture if cleanup fails.
+    }
+  }
+
+  return {
+    name: resultName,
+    createdName,
+    groups: finalGroups,
+    hasManualOrder: Boolean(manualOrder?.length) || (manualOrder === undefined && storedOrder.length > 0),
+  };
 };
 
 export const insertEvidence = async ({
@@ -1670,230 +1834,23 @@ export const insertEvidence = async ({
   }
 
   let createdImageName: string | undefined;
-
   try {
     return await Excel.run(async (context) => {
-      const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
-      const shapes = sheet.shapes;
-      const leftRange = sheet.getRange(LAYOUT_CONFIG.leftAnchorRange);
-      const rightRange = sheet.getRange(LAYOUT_CONFIG.rightAnchorRange);
-      const fullRange = sheet.getRange(LAYOUT_CONFIG.fullAnchorRange);
-      const sourcePicture = sourceShape
-        ? context.workbook.worksheets
-            .getItem(sourceShape.worksheetId)
-            .shapes.getItem(sourceShape.shapeId)
-        : undefined;
-      const { store: groupOrderStore, order: groupOrder } = await loadGroupOrder(
-        context,
-        arrangementScope(scenario, testTypeId),
-      );
-
-      shapes.load("items/id,items/name,items/left,items/top,items/width,items/height,items/altTextDescription");
-      leftRange.load("left,width");
-      rightRange.load("left,width");
-      fullRange.load("left,width");
-      sourcePicture?.load("type,width,height");
-      const adoptedHeaderRange = adoptedHeader
-        ? sheet.getRangeByIndexes(
-            adoptedHeader.rowIndex,
-            adoptedHeader.columnIndex,
-            1,
-            adoptedHeader.columnCount,
-          )
-        : undefined;
-      adoptedHeaderRange?.load("text,values,formulas");
-      await context.sync();
-
-      if (sourcePicture && sourcePicture.type !== "Image") {
-        throw new ExcelServiceError("Selected Excel shape is not a picture.");
-      }
-      if (adoptedHeader) {
-        const expectedColumn = EVIDENCE_MODULES[moduleId].placement === "right" ? 5 : 0;
-        const currentText = adoptedHeaderRange?.text
-          .flat()
-          .map((value) => value.trim())
-          .find(Boolean) ?? "";
-        if (
-          adoptedHeader.worksheetName !== scenario.worksheetName ||
-          adoptedHeader.columnIndex !== expectedColumn ||
-          currentText !== adoptedHeader.text
-        ) {
-          throw new ExcelServiceError("The selected existing header changed or no longer matches this evidence type.");
-        }
-      }
-
-      const targetScenarioKey = scenarioKey(scenario.scenarioId);
-      const existingNames = shapes.items.map((shape) => shape.name);
-      const sequence = nextEvidenceSequence(existingNames, targetScenarioKey);
-      createdImageName = imageShapeName(scenario.scenarioId, moduleId, sequence);
-
-      const layoutImages: LayoutImage[] = [];
-      const metadataByName = new Map<string, ManagedShapeMetadata>();
-      for (const shape of shapes.items) {
-        const parsed = parseImageShapeName(shape.name);
-        if (parsed?.scenarioKey !== targetScenarioKey) continue;
-        const metadata = parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
-        if (metadata.testTypeId !== testTypeId) continue;
-        metadataByName.set(shape.name, metadata);
-        layoutImages.push({
-          name: shape.name,
-          moduleId: parsed.moduleId,
-          sequence: parsed.sequence,
-          naturalWidth: shape.width,
-          naturalHeight: shape.height,
-          caption: metadata.caption,
-          side: metadata.side,
-          genericGroupId: metadata.genericGroupId,
-          genericGroupHeader: metadata.genericGroupHeader,
-        });
-      }
-
-      layoutImages.push({
-        name: createdImageName,
-        moduleId,
-        sequence,
-        naturalWidth: sourcePicture?.width ?? image.width * 0.75,
-        naturalHeight: sourcePicture?.height ?? image.height * 0.75,
-        caption: effectiveCaption,
-        side: effectiveSide,
-      });
-      metadataByName.set(createdImageName, {
-        version: MANAGED_METADATA_VERSION,
+      const result = await runReflow(context, {
+        scenario,
         testTypeId,
-        caption: effectiveCaption,
-        side: moduleId === "GENERIC_SCREENSHOT" ? effectiveSide : undefined,
-      });
-      resolveGenericGroups(layoutImages, metadataByName, createdImageName);
-      let effectiveGroupOrder = groupOrder;
-      if (adoptedHeader) {
-        const probe = buildLayout({
-          selectedModules: [...new Set(layoutImages.map((layoutImage) => layoutImage.moduleId))],
-          images: layoutImages,
-          groupOrder,
-          anchors: anchorsFromRanges(leftRange, rightRange, fullRange),
-          requestedBaseTop: 0,
-          obstacles: [],
-        });
-        const groupByImage = new Map(probe.images.map((placement) => [placement.name, placement.groupKey]));
-        const createdGroupKey = groupByImage.get(createdImageName);
-        const existingTopByGroup = new Map<string, number>();
-        for (const shape of shapes.items) {
-          const groupKey = groupByImage.get(shape.name);
-          if (!groupKey) continue;
-          existingTopByGroup.set(groupKey, Math.min(existingTopByGroup.get(groupKey) ?? Number.POSITIVE_INFINITY, shape.top));
-        }
-        const groups = getEvidenceGroups(
-          [...new Set(layoutImages.map((layoutImage) => layoutImage.moduleId))],
-          layoutImages,
-          groupOrder,
-        );
-        const originalPosition = new Map(groups.map((group, index) => [group.key, index]));
-        effectiveGroupOrder = groups
-          .map((group) => group.key)
-          .sort((first, second) => {
-            const firstTop = existingTopByGroup.get(first) ?? (first === createdGroupKey ? adoptedHeader.top : Number.POSITIVE_INFINITY);
-            const secondTop = existingTopByGroup.get(second) ?? (second === createdGroupKey ? adoptedHeader.top : Number.POSITIVE_INFINITY);
-            return firstTop - secondTop || (originalPosition.get(first) ?? 0) - (originalPosition.get(second) ?? 0);
-          });
-      }
-      const obstacleShapes = shapes.items
-        .filter((shape) => {
-          if (sourceShape && shape.id === sourceShape.shapeId) return false;
-          const parsed = parseImageShapeName(shape.name);
-          if (parsed?.scenarioKey === targetScenarioKey) {
-            return parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId).testTypeId !== testTypeId;
-          }
-          return !isManagedShapeName(shape.name);
-        });
-      const anchors = anchorsFromRanges(leftRange, rightRange, fullRange);
-      const ownedHeadings = new Map<string, ManagedHeadingMetadata>();
-      for (const metadata of metadataByName.values()) {
-        if (metadata.heading) ownedHeadings.set(metadata.heading.address, metadata.heading);
-      }
-      const userBands = await loadUserCellBands(context, sheet, ownedHeadings, adoptedHeader);
-      const unmanagedBands = await shapeObstacleBands(
-        context,
-        sheet,
-        obstacleShapes,
-        anchors.left.left,
-        anchors.right.left + anchors.right.width,
-      );
-      const preparedIncremental = await prepareIncrementalInsertion({
-        context,
-        sheet,
-        layoutImages,
-        newImageName: createdImageName,
-        existingShapes: new Map(
-          layoutImages
-            .filter((layoutImage) => layoutImage.name !== createdImageName)
-            .flatMap((layoutImage) => {
-              const shape = shapes.items.find((candidate) => candidate.name === layoutImage.name);
-              return shape ? [[layoutImage.name, shape] as const] : [];
-            }),
-        ),
-        metadataByName,
-        anchors,
-        groupOrder: effectiveGroupOrder,
-        userBands,
-        unmanagedBands,
+        insert: { moduleId, caption: effectiveCaption, side: effectiveSide, image, sourceShape },
         adoptedHeader,
       });
-
-      const shapeByName = new Map(shapes.items.map((shape) => [shape.name, shape]));
-
-      const newImage = sourcePicture ? sourcePicture.copyTo(sheet) : shapes.addImage(image.base64);
-      newImage.name = createdImageName;
-      newImage.altTextTitle = EVIDENCE_MODULES[moduleId].displayName;
-      shapeByName.set(createdImageName, newImage);
-
-      for (const shape of shapes.items) {
-        if (
-          testTypeId === "SOA" &&
-          (shape.name.startsWith(`EVH__${targetScenarioKey}__`) ||
-            shape.name.startsWith(`EVC__${targetScenarioKey}__`))
-        ) {
-          shape.delete();
-        }
-      }
-
-      applyIncrementalInsertion({
-        prepared: preparedIncremental,
-        newShape: newImage,
-        shapeByName,
-        layoutImages,
-        metadataByName,
-        testTypeId,
-      });
-      if (effectiveGroupOrder.length > 0 && (groupOrder.length > 0 || Boolean(adoptedHeader))) {
-        saveGroupOrder(
-          context,
-          groupOrderStore,
-          arrangementScope(scenario, testTypeId),
-          getEvidenceGroups(
-            [...new Set(layoutImages.map((layoutImage) => layoutImage.moduleId))],
-            layoutImages,
-            effectiveGroupOrder,
-          ).map((group) => group.key),
-        );
-      }
-
-      await context.sync();
-      if (sourcePicture) {
-        try {
-          sourcePicture.delete();
-          await context.sync();
-        } catch {
-          // The managed copy is already inserted; preserve it if temporary-shape cleanup fails.
-        }
-      }
-      return createdImageName;
+      createdImageName = result.createdName;
+      return result.name;
     });
   } catch (error) {
     if (createdImageName && isOfficeHostAvailable()) {
       try {
         await Excel.run(async (context) => {
-          const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
-          const imageShape = sheet.shapes.getItemOrNullObject(createdImageName!);
+          const imageShape = context.workbook.worksheets.getItem(scenario.worksheetName)
+            .shapes.getItemOrNullObject(createdImageName!);
           imageShape.load("name");
           await context.sync();
           if (!imageShape.isNullObject) imageShape.delete();
@@ -1905,6 +1862,29 @@ export const insertEvidence = async ({
     }
     throw new ExcelServiceError(toMessage(error));
   }
+};
+
+/** Adds a Generic header row without a picture. Later screenshots with the same Header join it. */
+export const insertHeaderOnly = async (
+  scenario: ScenarioContext,
+  testTypeId: TestTypeId,
+  text: string,
+): Promise<string> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  if (!isTestTypeId(testTypeId) || !TEST_TYPE_PROFILES[testTypeId].moduleIds.includes("GENERIC_SCREENSHOT")) {
+    throw new ExcelServiceError("Headers are unavailable for selected test type.");
+  }
+  if (text.trim() === "") throw new ExcelServiceError("Enter Header text first.");
+  if (text.length > CAPTION_MAXIMUM_LENGTH) {
+    throw new ExcelServiceError(`Header exceeds ${CAPTION_MAXIMUM_LENGTH} characters.`);
+  }
+  return Excel.run(async (context) => (await runReflow(context, {
+    scenario,
+    testTypeId,
+    insertHeader: { text },
+  })).name).catch((error: unknown) => {
+    throw new ExcelServiceError(toMessage(error));
+  });
 };
 
 export interface EvidenceArrangement {
@@ -1922,7 +1902,9 @@ export const readEvidenceArrangement = async (
   return Excel.run(async (context) => {
     const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
     const shapes = sheet.shapes;
-    const { order } = await loadGroupOrder(context, arrangementScope(scenario, testTypeId));
+    const scope = arrangementScope(scenario, testTypeId);
+    const { order } = await loadGroupOrder(context, scope);
+    const headerStore = await loadHeaderOnlyStore(context);
     shapes.load("items/name,items/width,items/height,items/altTextDescription");
     await context.sync();
 
@@ -1947,18 +1929,41 @@ export const readEvidenceArrangement = async (
         genericGroupHeader: metadata.genericGroupHeader,
       });
     }
+    for (const entry of headerEntriesFor(headerStore, scope)) {
+      const name = headerOnlyName(entry.sequence);
+      metadataByName.set(name, {
+        version: MANAGED_METADATA_VERSION,
+        testTypeId,
+        caption: entry.text,
+        side: "left",
+        genericGroupId: headerOnlyGroupId(entry.sequence),
+        genericGroupHeader: entry.text,
+      });
+      layoutImages.push({
+        name,
+        moduleId: "GENERIC_SCREENSHOT",
+        sequence: entry.sequence,
+        naturalWidth: 1,
+        naturalHeight: 1,
+        caption: entry.text,
+        side: "left",
+        genericGroupId: headerOnlyGroupId(entry.sequence),
+        genericGroupHeader: entry.text,
+        headerOnly: true,
+      });
+    }
     resolveGenericGroups(layoutImages, metadataByName);
     const selectedModules = [...new Set(layoutImages.map((layoutImage) => layoutImage.moduleId))];
-    const anchoredKeys = new Set(
+    const convertedKeys = new Set(
       getEvidenceLayoutGroups(selectedModules, layoutImages, order)
         .filter((group) => group.rows.flat().some(
-          (image) => metadataByName.get(image.name)?.heading?.origin === "adopted",
+          (image) => Boolean(metadataByName.get(image.name)?.conversionId),
         ))
         .map((group) => group.key),
     );
     return {
       groups: getEvidenceGroups(selectedModules, layoutImages, order)
-        .map((group) => ({ ...group, anchored: anchoredKeys.has(group.key) })),
+        .map((group) => ({ ...group, converted: convertedKeys.has(group.key) })),
       hasManualOrder: order.length > 0,
     };
   }).catch((error: unknown) => {
@@ -1979,108 +1984,31 @@ const updateEvidenceArrangement = async (
   }
 
   return Excel.run(async (context) => {
-    const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
-    const shapes = sheet.shapes;
-    const leftRange = sheet.getRange(LAYOUT_CONFIG.leftAnchorRange);
-    const rightRange = sheet.getRange(LAYOUT_CONFIG.rightAnchorRange);
-    const fullRange = sheet.getRange(LAYOUT_CONFIG.fullAnchorRange);
-    const usedRange = sheet.getUsedRangeOrNullObject(true);
-    const scope = arrangementScope(scenario, testTypeId);
-    const { store } = await loadGroupOrder(context, scope);
-    shapes.load("items/name,items/left,items/top,items/width,items/height,items/altTextDescription");
-    leftRange.load("left,width");
-    rightRange.load("left,width");
-    fullRange.load("left,width");
-    usedRange.load("top,height");
+    const journalSetting = context.workbook.settings.getItemOrNullObject(ARRANGEMENT_JOURNAL_KEY);
+    journalSetting.load("value");
     await context.sync();
-
-    const targetScenarioKey = scenarioKey(scenario.scenarioId);
-    const candidates = shapes.items.flatMap((shape) => {
-      const parsed = parseImageShapeName(shape.name);
-      if (parsed?.scenarioKey !== targetScenarioKey) return [];
-      const metadata = parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
-      return metadata.testTypeId === testTypeId ? [{ shape, parsed, metadata }] : [];
-    });
-    if (candidates.length === 0) throw new ExcelServiceError("No evidence exists to arrange.");
-
-    const layoutImages: LayoutImage[] = candidates.map(({ shape, parsed, metadata }) => ({
-      name: shape.name,
-      moduleId: parsed.moduleId,
-      sequence: parsed.sequence,
-      naturalWidth: shape.width,
-      naturalHeight: shape.height,
-      caption: metadata.caption,
-      side: metadata.side,
-      genericGroupId: metadata.genericGroupId,
-      genericGroupHeader: metadata.genericGroupHeader,
-    }));
-    const metadataByName = new Map(candidates.map(({ shape, metadata }) => [shape.name, metadata]));
-    resolveGenericGroups(layoutImages, metadataByName);
-    if (candidates.some(({ metadata }) => metadata.heading?.origin === "adopted")) {
+    const arrangementJournal = journalSetting.isNullObject
+      ? undefined
+      : parseArrangementJournal(journalSetting.value);
+    if (
+      arrangementJournal &&
+      (arrangementJournal.worksheetName !== scenario.worksheetName ||
+        arrangementJournal.scenarioId !== scenario.scenarioId ||
+        arrangementJournal.testTypeId !== testTypeId)
+    ) {
       throw new ExcelServiceError(
-        "Converted in-place evidence is anchored to its worksheet header and cannot be rearranged yet.",
+        "Another evidence arrangement was interrupted. Return to that scenario and apply it again.",
       );
     }
-    const groupOrder = normalizedRequest ?? [];
-    const originalBaseTop = Math.max(0, Math.min(...candidates.map(({ shape, parsed, metadata }) =>
-      shape.top - (hasManagedHeading(parsed.moduleId, metadata)
-        ? LAYOUT_CONFIG.headingHeight + LAYOUT_CONFIG.headingGap
-        : 0))));
-    const managedBottom = Math.max(0, ...candidates.map(({ shape }) => shape.top + shape.height));
-    const ownedHeadings = new Map<string, ManagedHeadingMetadata>();
-    for (const metadata of metadataByName.values()) {
-      if (metadata.heading) ownedHeadings.set(metadata.heading.address, metadata.heading);
-    }
-    const userBands = await loadUserCellBands(context, sheet, ownedHeadings);
-    if (userBands.some((band) => band.top < managedBottom && band.bottom > originalBaseTop)) {
-      throw new ExcelServiceError(
-        "Worksheet content is fixed between evidence sections. Move only evidence within an unobstructed section.",
-      );
-    }
-    const usedBottom = usedRange.isNullObject ? 0 : usedRange.top + usedRange.height;
-    const userContentFloor = usedBottom > managedBottom + LAYOUT_CONFIG.collisionGap
-      ? usedBottom + LAYOUT_CONFIG.groupGap
-      : 0;
-    const obstacles = shapes.items
-      .filter((shape) => {
-        const parsed = parseImageShapeName(shape.name);
-        if (parsed?.scenarioKey === targetScenarioKey) {
-          return parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId).testTypeId !== testTypeId;
-        }
-        return !isManagedShapeName(shape.name);
-      })
-      .map((shape) => ({ left: shape.left, top: shape.top, width: shape.width, height: shape.height }));
-    const prepared = await prepareEvidenceReflow({
-      context,
-      sheet,
+    const effectiveRequest = arrangementJournal ? arrangementJournal.requestedOrder : normalizedRequest;
+    const result = await runReflow(context, {
+      scenario,
       testTypeId,
-      layoutImages,
-      previousMetadata: metadataByName.values(),
-      groupOrder,
-      anchors: anchorsFromRanges(leftRange, rightRange, fullRange),
-      requestedBaseTop: Math.max(originalBaseTop, userContentFloor),
-      obstacles,
+      requestedOrder: effectiveRequest,
+      journal: true,
     });
-    applyEvidenceReflow({
-      prepared,
-      shapeByName: new Map(candidates.map(({ shape }) => [shape.name, shape])),
-      layoutImages,
-      metadataByName,
-      testTypeId,
-    });
-    const groups = getEvidenceGroups(
-      [...new Set(layoutImages.map((layoutImage) => layoutImage.moduleId))],
-      layoutImages,
-      groupOrder,
-    );
-    saveGroupOrder(
-      context,
-      store,
-      scope,
-      normalizedRequest === null ? null : groups.map((group) => group.key),
-    );
-    await context.sync();
-    return { groups, hasManualOrder: normalizedRequest !== null };
+    if (result.groups.length === 0) throw new ExcelServiceError("No evidence exists to arrange.");
+    return { groups: result.groups, hasManualOrder: effectiveRequest !== null };
   }).catch((error: unknown) => {
     throw new ExcelServiceError(toMessage(error));
   });
@@ -2097,98 +2025,28 @@ export const resetEvidenceArrangement = async (
   testTypeId: TestTypeId,
 ): Promise<EvidenceArrangement> => updateEvidenceArrangement(scenario, testTypeId, null);
 
+/** Re-applies the layout without adding or removing anything (fixes manual drift). */
+export const tidyEvidence = async (
+  scenario: ScenarioContext,
+  testTypeId: TestTypeId,
+): Promise<number> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  return Excel.run(async (context) => (await runReflow(context, { scenario, testTypeId })).groups.length)
+    .catch((error: unknown) => {
+      throw new ExcelServiceError(toMessage(error));
+    });
+};
+
 export const removeLastInsertedEvidence = async (
   scenario: ScenarioContext,
   testTypeId: TestTypeId,
 ): Promise<string> => {
   if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
-
-  return Excel.run(async (context) => {
-    const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
-    const shapes = sheet.shapes;
-    const { store: groupOrderStore, order: groupOrder } = await loadGroupOrder(
-      context,
-      arrangementScope(scenario, testTypeId),
-    );
-    shapes.load("items/name,items/width,items/height,items/altTextDescription");
-    await context.sync();
-
-    const targetScenarioKey = scenarioKey(scenario.scenarioId);
-    const candidates = shapes.items
-      .map((shape) => {
-        const parsed = parseImageShapeName(shape.name);
-        return {
-          shape,
-          parsed,
-          metadata: parsed ? parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId) : undefined,
-        };
-      })
-      .filter(
-        (item) =>
-          item.parsed?.scenarioKey === targetScenarioKey &&
-          item.metadata?.testTypeId === testTypeId,
-      )
-      .sort((a, b) => b.parsed!.sequence - a.parsed!.sequence);
-    const latest = candidates[0];
-    if (!latest?.parsed || !latest.metadata) {
-      throw new ExcelServiceError("No add-in-created evidence exists for this scenario.");
-    }
-
-    const remaining = candidates.slice(1).filter(
-      (item): item is typeof item & { parsed: NonNullable<typeof item.parsed>; metadata: ManagedShapeMetadata } =>
-        Boolean(item.parsed && item.metadata),
-    );
-    const layoutImages: LayoutImage[] = remaining.map(({ shape, parsed, metadata }) => ({
-      name: shape.name,
-      moduleId: parsed.moduleId,
-      sequence: parsed.sequence,
-      naturalWidth: shape.width,
-      naturalHeight: shape.height,
-      caption: metadata.caption,
-      side: metadata.side,
-      genericGroupId: metadata.genericGroupId,
-      genericGroupHeader: metadata.genericGroupHeader,
-    }));
-    const remainingMetadata = new Map(remaining.map((item) => [item.shape.name, item.metadata]));
-    resolveGenericGroups(layoutImages, remainingMetadata);
-
-    const captionName = captionShapeName(
-      scenario.scenarioId,
-      latest.parsed.moduleId,
-      latest.parsed.sequence,
-    );
-    const captionShape = shapes.getItemOrNullObject(captionName);
-    captionShape.load("name");
-    const headingStillUsed = latest.metadata.heading && remaining.some(
-      ({ metadata }) => metadata.heading?.address === latest.metadata!.heading!.address,
-    );
-    const removableHeading = latest.metadata.heading?.origin !== "adopted" && !headingStillUsed
-      ? sheet.getRange(latest.metadata.heading?.address ?? "A1")
-      : undefined;
-    removableHeading?.load("values");
-    await context.sync();
-
-    latest.shape.delete();
-    if (!captionShape.isNullObject) captionShape.delete();
-    if (
-      removableHeading &&
-      removableHeading.values[0]?.[0] === latest.metadata.heading?.text
-    ) removableHeading.clear("All");
-    if (groupOrder.length > 0) {
-      saveGroupOrder(
-        context,
-        groupOrderStore,
-        arrangementScope(scenario, testTypeId),
-        getEvidenceGroups(
-          [...new Set(layoutImages.map((layoutImage) => layoutImage.moduleId))],
-          layoutImages,
-          groupOrder,
-        ).map((group) => group.key),
-      );
-    }
-    await context.sync();
-    return latest.shape.name;
-  }).catch((error: unknown) => {
+  return Excel.run(async (context) => (await runReflow(context, {
+    scenario,
+    testTypeId,
+    removeLatest: true,
+  })).name).catch((error: unknown) => {
     throw new ExcelServiceError(toMessage(error));
   });
 };

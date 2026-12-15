@@ -8,7 +8,9 @@ Proof-of-concept Excel task-pane add-in. Organizes screenshots after tester manu
 src/config/evidenceModules.ts   Typed module catalog
 src/config/layoutProfiles.ts    Image, workbook, and layout configuration
 src/services/imageValidation.ts MIME, signature, size, and decode validation
-src/services/layoutEngine.ts    Pure pairing and geometry engine
+src/services/layoutEngine.ts    Pure grouping and pairing engine
+src/services/flowLayout.ts      Pure row-snapped "text wrap" placement planner
+src/services/headerStore.ts     Header-only entries stored in workbook settings
 src/services/shapeNames.ts      Managed shape names and sequences
 src/services/excelService.ts    Office.js workbook reads and writes
 src/App.tsx                     One modular task-pane UI
@@ -91,19 +93,38 @@ Some Microsoft 365 builds also expose **Upload My Add-in** directly.
 4. Choose Evidence Type.
 5. For Generic Screenshot, choose **Left (A:D)** or **Right (F:I)** and optionally enter dynamic Header. Right images start at column F and match the `A:D` width.
 6. To copy a picture from another workbook, select it in workbook A and press `Ctrl+C`. In workbook B, paste the Excel object onto the destination scenario sheet.
-7. Select **Use pasted Excel picture**, then click the picture you just pasted. The task pane previews the picture.
+7. Select **Use pasted Excel picture**. If the pasted picture is still selected it is picked up immediately; otherwise click it. Pictures pasted after pressing the button are detected too. The task pane previews the picture.
 8. Select **Insert**. After successful insertion, the temporary pasted object is replaced by the managed evidence image. The original in workbook A stays in place. Screenshot insertion never changes worksheet Status.
 9. In separate **Worksheet Status** panel, choose `PASS/FAIL`, `PASS`, or `FAIL`. Changing dropdown immediately updates workbook; no button required.
 
 Changing selected row while already on `Summary` does not activate another worksheet. Use refresh icon after changing Summary row.
 
-Images are appended below existing evidence and user-owned content in `A:I`. Existing `Picture N` objects are not changed unless the tester explicitly selects a temporary pasted object through **Use pasted Excel picture**; that temporary object is removed only after its managed evidence copy is inserted. Values, formulas, and unmanaged shapes create protected vertical bands with one blank worksheet row after them. Earlier managed evidence stays fixed while the new screenshot continues below the protected content.
+### Placement: one row-snapped flow
 
-Use **Convert Existing** to bring worksheet evidence that predates the add-in under management. Select one cell or one row in `A:D` or `F:I`, then choose either **Header and pictures** to review and convert detected Excel picture objects or **Header for next insertion** to adopt only the header once. Conversion adopts checked pictures in place: their exact position, size, crop, rotation, and z-order stay unchanged, and the selected header is formatted without being cleared, unmerged, duplicated, or moved. Interrupted conversions resume from workbook metadata. The review defaults to the evidence type inferred from the header and allows a manual override.
+Insert, Remove Last Inserted, Arrange Evidence, and **Re-align** all run the same deterministic layout:
 
-Managed placement treats values and formulas as user-owned content, including formulas that display an empty string. Content anywhere in `A:I` blocks that vertical band, even when the opposite screenshot slot is empty. Paired screenshots remain aligned below the obstruction; only the affected pair row and required later rows in that group may move. Edited managed headings remain untouched. Empty table cells and formatting by themselves do not block placement.
+- Every heading and every picture starts exactly on a worksheet row boundary, using the sheet's real row heights (wrapped text, custom heights, hidden rows). Headings and pictures cannot drift apart.
+- Evidence flows down from the top of the existing managed block (or one blank row below the last content when the sheet has no evidence yet).
+- Rows holding your own values or formulas anywhere in `A:I` are never covered or overwritten. Evidence continues one blank row below them, like Word wrapping text around a picture. The same applies to unmanaged pictures and shapes in `A:I`.
+- A heading always stays together with its first picture row.
+- Running the layout twice gives the same result, so unchanged evidence does not move. A managed picture nudged by hand snaps back on the next operation; use **Re-align** to do that on demand.
+- Managed pictures use *Move but don't size with cells*, so resizing a row never stretches a screenshot.
 
-Converted sections remain anchored to their adopted worksheet headers. Arrange Evidence marks them **Fixed in place** and does not reflow them. Removing the latest converted picture leaves remaining converted geometry and the adopted header untouched.
+Existing `Picture N` objects are not changed unless the tester explicitly selects a temporary pasted object through **Use pasted Excel picture**; that temporary object is removed only after its managed evidence copy is inserted.
+
+### Header without a picture
+
+For Generic Screenshot, type a Header and select **Add header only**. The gray header row is placed in the flow without any screenshot. Later Generic screenshots with the exact same Header go directly under it. **Remove Last Inserted** removes the header when it was the latest addition. Header-only entries are stored in workbook settings because they have no picture to carry metadata.
+
+### Edited headers
+
+If you retype a managed gray header, your text is kept and becomes that group's heading: it moves with its group, and no duplicate is created. A header you edited or adopted is never cleared when its group disappears.
+
+Use **Convert Existing** to bring worksheet evidence that predates the add-in under management. Select one cell or one row in `A:D` or `F:I`, then choose either **Header and pictures** to review and convert detected Excel picture objects or **Header for next insertion** to adopt only the header once. For Statement Duplicate and MCD, choose **Pictures without header**, start picture picking, then click each unmanaged Excel picture to add it to the review. Conversion adopts checked pictures in place: their exact position, size, crop, rotation, and z-order stay unchanged. Headed conversion formats the selected header without clearing, unmerging, duplicating, or moving it. Headerless conversion never writes worksheet cells. Interrupted conversions resume from workbook metadata.
+
+Managed placement treats values and formulas as user-owned content, including formulas that display an empty string. Content anywhere in `A:I` blocks that row, even when the opposite screenshot slot is empty. Paired screenshots stay aligned below the obstruction. Empty table cells and formatting by themselves do not block placement.
+
+Arrange Evidence marks converted sections as **Converted**. Conversion itself changes nothing on the sheet. On the next insert, remove, arrange, or re-align, converted pictures join the flow: they keep their size, snap under their adopted header, and move with it. Headerless Statement Duplicate and MCD groups move pictures only. User-owned cells, formulas, and unmanaged shapes remain fixed. Interrupted arrangements resume from workbook metadata.
 
 Test Type, Status, and each profile's last Evidence Type, Generic Side, and Header are stored in Excel workbook settings. A workbook without saved choices defaults to `General` and `PASS/FAIL` Status. Changing Test Type restores that profile's choices while keeping pending screenshot and Status. Scenario refresh preserves Evidence Type, Side, and Header; recognized worksheet Status takes precedence. General and SOA evidence are isolated: one profile does not reflow or remove another profile's images.
 
@@ -130,7 +151,7 @@ EV__SCENARIO_ID__MODULE_ID__SEQUENCE
 EV__TS4_1_1__PDF_PAPER__001
 ```
 
-**Remove Last Inserted** deletes only highest-sequence `EV__...` image for selected Test Type. Remaining managed groups compact upward while preserving pair alignment and staying below non-add-in shapes and user cell content appended below the managed block. Backward-compatible cleanup also removes matching legacy `EVC__...` caption shape if present.
+**Remove Last Inserted** deletes only the highest-sequence `EV__...` image (or header-only entry) for the selected Test Type. Remaining managed groups compact upward through the same flow, preserving pair alignment and wrapping around user content. Backward-compatible cleanup also removes matching legacy `EVC__...` caption shape if present.
 
 New evidence headings use worksheet cells, not shapes:
 
@@ -245,5 +266,7 @@ Company rollout should use approved internal HTTPS hosting or private GitHub Ent
 - Only first milestone layouts are validated in configuration.
 - Real Excel host acceptance must run on Windows Excel and Excel for web.
 - Excel copies worksheet pictures as Office drawing objects that task-pane clipboard APIs cannot read directly. Cross-workbook transfer therefore requires a temporary native Excel paste onto the destination worksheet before selecting **Use pasted Excel picture**.
-- Manual position changes to add-in-managed images are normalized during the next insertion or removal; unrelated shapes remain untouched.
+- Manual position changes to add-in-managed images are normalized during the next insertion, removal, or Re-align; unrelated shapes remain untouched.
+- Instant pasted-picture detection needs ExcelApi 1.19 (current Microsoft 365). Older builds fall back to click detection, re-scanning for new pictures every 1.5 seconds while picking.
+- Grouped shapes are not picked as pictures; ungroup first.
 - Evidence count is not updated because no evidence-count cell is configured.

@@ -133,6 +133,7 @@ details[open] summary::before { transform: rotate(45deg); }
 .header-input-row { display: flex; gap: 8px; }
 .header-input-row input { flex: 1 1 auto; min-width: 0; }
 .clear-header-button { flex: 0 0 auto; padding-inline: 10px; }
+.add-header-button { margin-top: 8px; width: 100%; }
 input[type="text"], select {
   background: #fff;
   border: 1px solid #aeb5bc;
@@ -221,7 +222,7 @@ input[type="text"]:focus, select:focus {
 
 .actions { display: grid; gap: 10px; }
 .arrange-evidence-button { width: 100%; }
-.evidence-tools { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.evidence-tools { display: grid; gap: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .adopted-header-notice {
   align-items: center;
   background: #eef6fc;
