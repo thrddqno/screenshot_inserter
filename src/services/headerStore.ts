@@ -62,12 +62,15 @@ export const parseHeaderOnlyStore = (value: unknown): HeaderOnlyStore => {
   return { version: VERSION, entries };
 };
 
-const inScope = (entry: EvidenceArrangementScope, scope: EvidenceArrangementScope): boolean =>
+/** Headers belong to the sheet's shared layout, whichever test type created them. */
+const inScope = (entry: EvidenceArrangementScope, scope: Pick<EvidenceArrangementScope, "worksheetName" | "scenarioId">): boolean =>
   entry.worksheetName === scope.worksheetName &&
-  entry.scenarioId === scope.scenarioId &&
-  entry.testTypeId === scope.testTypeId;
+  entry.scenarioId === scope.scenarioId;
 
-export const headerEntriesFor = (store: HeaderOnlyStore, scope: EvidenceArrangementScope): HeaderOnlyEntry[] =>
+export const headerEntriesFor = (
+  store: HeaderOnlyStore,
+  scope: Pick<EvidenceArrangementScope, "worksheetName" | "scenarioId">,
+): HeaderOnlyEntry[] =>
   store.entries.filter((entry) => inScope(entry, scope));
 
 /** All header sequences for a scenario regardless of test type, so sequences never collide. */
@@ -86,7 +89,7 @@ export const loadHeaderOnlyStore = async (context: Excel.RequestContext): Promis
 export const saveHeaderOnlyStore = (
   context: Excel.RequestContext,
   store: HeaderOnlyStore,
-  scope: EvidenceArrangementScope,
+  scope: Pick<EvidenceArrangementScope, "worksheetName" | "scenarioId">,
   scopedEntries: readonly HeaderOnlyEntry[],
 ): void => {
   const others = store.entries.filter((entry) => !inScope(entry, scope));

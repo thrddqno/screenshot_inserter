@@ -15,14 +15,13 @@ import type {
   TestTypeId,
   WorkbookPictureReference,
 } from "../types/evidence";
-import { TEST_TYPE_IDS } from "../types/evidence";
 import { createPendingImage } from "./imageValidation";
 import { discoverScenario, findSummaryScenarioColumn, isSummaryWorksheet } from "./workbookDiscovery";
 import {
   arrangementScope,
-  loadGroupOrder,
+  loadSheetGroupOrder,
   normalizeGroupOrder,
-  saveGroupOrder,
+  saveSheetGroupOrder,
 } from "./evidenceArrangement";
 import {
   getEvidenceGroups,
@@ -43,6 +42,7 @@ import {
 import {
   formatHeadingCell,
   loadHeadingStyle,
+  NO_FILL,
   normalizeHeadingFill,
   saveHeadingStyle,
   type HeadingStyle,
@@ -84,6 +84,8 @@ interface ManagedHeadingMetadata {
   origin?: "generated" | "adopted";
   columnCount?: 1 | 4;
   formula?: string;
+  /** Fill this header was given ("#RRGGBB" or "none"); each header keeps its own color. */
+  fill?: string;
 }
 
 interface ManagedShapeMetadata {
@@ -251,6 +253,7 @@ const parseManagedMetadata = (
                 formula: typeof heading.formula === "string" && heading.formula.length <= 1_000
                   ? heading.formula
                   : undefined,
+                fill: normalizeHeadingFill(heading.fill),
               }
             : undefined,
         conversionId: typeof value.conversionId === "string" && value.conversionId.length <= 100
@@ -688,7 +691,7 @@ export const scanExistingEvidence = async (
     );
     const rightSlot = sheet.getRange(LAYOUT_CONFIG.rightAnchorRange);
     const source = sheet.getRangeByIndexes(header.rowIndex, header.columnIndex, 1, header.columnCount);
-    shapes.load("items/id,items/name,items/type,items/left,items/top,items/width,items/height");
+    shapes.load("items/id,items/name,items/type,items/left,items/top,items/width,items/height,items/altTextDescription");
     usedRange.load("rowIndex,rowCount");
     slot.load("left,width");
     rightSlot.load("left");
@@ -736,7 +739,18 @@ export const scanExistingEvidence = async (
         height: shape.height,
         side: shape.left + shape.width / 2 >= rightSlot.left ? "right" : "left",
       }));
-    return { header, pictures };
+    // Pictures the add-in already manages under this header are not offered for conversion,
+    // but the tester should see that the header is already linked instead of "nothing found".
+    const headerAddress = rowAddress(header.rowIndex, header.columnIndex);
+    const managedCount = shapes.items.filter((shape) => {
+      const parsed = parseImageShapeName(shape.name);
+      if (!parsed) return false;
+      const metadata = parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
+      if (metadata.heading?.address === headerAddress) return true;
+      const center = shape.left + shape.width / 2;
+      return shape.top >= header.top + header.height && shape.top < boundaryTop && center >= slotLeft && center <= slotRight;
+    }).length;
+    return { header, pictures, managedCount };
   }).catch((error: unknown) => {
     throw new ExcelServiceError(toMessage(error));
   });
@@ -814,10 +828,7 @@ export const convertExistingEvidence = async ({
     const sourceHeader = header
       ? sheet.getRangeByIndexes(header.rowIndex, header.columnIndex, 1, header.columnCount)
       : undefined;
-    const { store: groupOrderStore, order: previousGroupOrder } = await loadGroupOrder(
-      context,
-      arrangementScope(scenario, testTypeId),
-    );
+    const { store: groupOrderStore, order: previousGroupOrder } = await loadSheetGroupOrder(context, scenario);
     const journalSetting = context.workbook.settings.getItemOrNullObject(CONVERSION_JOURNAL_KEY);
     shapes.load("items/id,items/name,items/type,items/left,items/top,items/width,items/height,items/altTextDescription");
     sourceHeader?.load("text,values,formulas");
@@ -1015,7 +1026,6 @@ export const convertExistingEvidence = async ({
       if (parsed?.scenarioKey !== targetScenarioKey) return [];
       const metadata = convertedMetadataByShapeId.get(shape.id) ??
         parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
-      if (metadata.testTypeId !== testTypeId) return [];
       return [{ shape, name: effectiveName, parsed, metadata }];
     });
     const layoutImages: LayoutImage[] = managed.map(({ shape, name, parsed, metadata }) => ({
@@ -1046,7 +1056,7 @@ export const convertExistingEvidence = async ({
       .map((group) => group.key);
     const groupOrderChanged = physicalOrder.some((key, index) => previousGroupOrder[index] !== key) ||
       physicalOrder.length !== previousGroupOrder.length;
-    saveGroupOrder(context, groupOrderStore, arrangementScope(scenario, testTypeId), physicalOrder);
+    saveSheetGroupOrder(context, groupOrderStore, scenario, physicalOrder);
     context.workbook.settings.add(CONVERSION_JOURNAL_KEY, null);
     await context.sync();
 
@@ -1221,6 +1231,8 @@ interface OldHeading {
   formula: string;
   displayText: string;
   clearRange: string;
+  /** Color the header currently has; it travels with the header when it moves. */
+  fill: string;
 }
 
 interface ScopeItem {
@@ -1260,9 +1272,17 @@ const cellHasContent = (cell: Excel.Range): boolean => {
   return (value !== "" && value != null) || (formula !== "" && formula != null);
 };
 
-const headingFingerprintMatches = (fill: unknown, style: HeadingStyle): boolean =>
+const headingFingerprintMatches = (fill: unknown, candidates: readonly (string | undefined)[]): boolean =>
   typeof fill === "string" &&
-  [style.fill, LAYOUT_CONFIG.headingFillColor].some((candidate) => candidate.toUpperCase() === fill.toUpperCase());
+  candidates.some((candidate) => candidate !== undefined && candidate.toUpperCase() === fill.toUpperCase());
+
+/** Excel reports a cell with no fill as white; keep "No Fill" headers fill-less when they move. */
+const currentHeadingFill = (cellFill: unknown, stored: string | undefined, fallback: string): string => {
+  const normalized = normalizeHeadingFill(cellFill);
+  if (!normalized) return stored ?? fallback;
+  if (normalized === "#FFFFFF" && stored !== "#FFFFFF") return NO_FILL;
+  return normalized;
+};
 
 const runReflow = async (
   context: Excel.RequestContext,
@@ -1275,8 +1295,9 @@ const runReflow = async (
   const rightRange = sheet.getRange(LAYOUT_CONFIG.rightAnchorRange);
   const fullRange = sheet.getRange(LAYOUT_CONFIG.fullAnchorRange);
   const usedRange = sheet.getRange("A:I").getUsedRangeOrNullObject(true);
+  // General and SOA share one layout per sheet; testTypeId only tags newly created items.
   const scope = arrangementScope(scenario, testTypeId);
-  const { store: groupOrderStore, order: storedOrder } = await loadGroupOrder(context, scope);
+  const { store: groupOrderStore, order: storedOrder } = await loadSheetGroupOrder(context, scenario);
   const headerStore = await loadHeaderOnlyStore(context);
   const headingStyle = await loadHeadingStyle(context);
   const sourcePicture = request.insert?.sourceShape
@@ -1324,7 +1345,6 @@ const runReflow = async (
     const parsed = parseImageShapeName(shape.name);
     if (parsed?.scenarioKey !== targetScenarioKey) continue;
     const metadata = parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
-    if (metadata.testTypeId !== testTypeId) continue;
     scopeItems.push({ shape, moduleId: parsed.moduleId, sequence: parsed.sequence, metadata });
   }
   let headerEntries = headerEntriesFor(headerStore, scope);
@@ -1397,7 +1417,7 @@ const runReflow = async (
     headerNameToEntry.set(name, entry);
     metadataByName.set(name, {
       version: MANAGED_METADATA_VERSION,
-      testTypeId,
+      testTypeId: entry.testTypeId,
       caption: entry.text,
       side: "left",
       genericGroupId: headerOnlyGroupId(entry.sequence),
@@ -1544,7 +1564,11 @@ const runReflow = async (
     const edited = probes.find(({ cell }, probeIndex) =>
       probeIndex === 0 &&
       cellHasContent(cell) &&
-      headingFingerprintMatches(cell.format?.fill?.color, headingStyle));
+      headingFingerprintMatches(cell.format?.fill?.color, [
+        record.fill,
+        headingStyle.fill,
+        LAYOUT_CONFIG.headingFillColor,
+      ]));
     const found = exact ?? edited;
     if (!found) return;
     const address = rowAddress(found.rowIndex, found.columnIndex);
@@ -1563,6 +1587,7 @@ const runReflow = async (
       displayText: exact
         ? record.text
         : String(found.cell.text?.[0]?.[0] ?? found.cell.values[0]?.[0] ?? record.text),
+      fill: currentHeadingFill(found.cell.format?.fill?.color, record.fill, headingStyle.fill),
       clearRange: columnCount > 1
         ? `${address}:${String.fromCharCode(65 + found.columnIndex + columnCount - 1)}${found.rowIndex + 1}`
         : address,
@@ -1711,7 +1736,7 @@ const runReflow = async (
     await context.sync();
     if (!legacyCaption.isNullObject) legacyCaption.delete();
   }
-  if (testTypeId === "SOA") {
+  {
     for (const shape of shapes.items) {
       if (shape.name.startsWith(`EVH__${targetScenarioKey}__`) || shape.name.startsWith(`EVC__${targetScenarioKey}__`)) {
         shape.delete();
@@ -1726,8 +1751,10 @@ const runReflow = async (
     const previous = oldHeadingByGroupModule.get(mapKey);
     const formula = previous ? previous.formula : toLiteralCellFormula(heading.text);
     cell.formulas = [[formula]];
-    formatHeadingCell(cell, headingStyle);
+    const fill = previous?.fill ?? headingStyle.fill;
+    formatHeadingCell(cell, { fill });
     headingByGroupModule.set(mapKey, {
+      fill,
       address,
       text: previous ? previous.displayText : heading.text,
       origin: previous?.record.origin === "adopted" ? "adopted" : "generated",
@@ -1767,7 +1794,7 @@ const runReflow = async (
     shape.placement = "OneCell";
     shape.altTextDescription = JSON.stringify({
       version: MANAGED_METADATA_VERSION,
-      testTypeId,
+      testTypeId: metadata.testTypeId,
       caption: image.caption,
       side: image.moduleId === "GENERIC_SCREENSHOT" ? image.side ?? "left" : undefined,
       genericGroupId: image.genericGroupId,
@@ -1795,7 +1822,7 @@ const runReflow = async (
     : request.requestedOrder !== undefined || storedOrder.length > 0 || Boolean(adoptedHeader && createdName)
       ? finalGroups.map((group) => group.key)
       : undefined;
-  if (manualOrder !== undefined) saveGroupOrder(context, groupOrderStore, scope, manualOrder);
+  if (manualOrder !== undefined) saveSheetGroupOrder(context, groupOrderStore, scenario, manualOrder);
   if (request.journal) context.workbook.settings.add(ARRANGEMENT_JOURNAL_KEY, null);
   await context.sync();
 
@@ -1909,7 +1936,7 @@ export const readEvidenceArrangement = async (
     const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
     const shapes = sheet.shapes;
     const scope = arrangementScope(scenario, testTypeId);
-    const { order } = await loadGroupOrder(context, scope);
+    const { order } = await loadSheetGroupOrder(context, scenario);
     const headerStore = await loadHeaderOnlyStore(context);
     shapes.load("items/name,items/width,items/height,items/altTextDescription");
     await context.sync();
@@ -1921,7 +1948,6 @@ export const readEvidenceArrangement = async (
       const parsed = parseImageShapeName(shape.name);
       if (parsed?.scenarioKey !== targetScenarioKey) continue;
       const metadata = parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
-      if (metadata.testTypeId !== testTypeId) continue;
       metadataByName.set(shape.name, metadata);
       layoutImages.push({
         name: shape.name,
@@ -1939,7 +1965,7 @@ export const readEvidenceArrangement = async (
       const name = headerOnlyName(entry.sequence);
       metadataByName.set(name, {
         version: MANAGED_METADATA_VERSION,
-        testTypeId,
+        testTypeId: entry.testTypeId,
         caption: entry.text,
         side: "left",
         genericGroupId: headerOnlyGroupId(entry.sequence),
@@ -1999,8 +2025,7 @@ const updateEvidenceArrangement = async (
     if (
       arrangementJournal &&
       (arrangementJournal.worksheetName !== scenario.worksheetName ||
-        arrangementJournal.scenarioId !== scenario.scenarioId ||
-        arrangementJournal.testTypeId !== testTypeId)
+        arrangementJournal.scenarioId !== scenario.scenarioId)
     ) {
       throw new ExcelServiceError(
         "Another evidence arrangement was interrupted. Return to that scenario and apply it again.",
@@ -2064,14 +2089,8 @@ export const readHeadingStyle = async (): Promise<HeadingStyle> => {
   });
 };
 
-/**
- * Saves the workbook header color and recolors managed headers on the current scenario sheet
- * (both test types). Other sheets pick it up on their next insert, remove, arrange or re-align.
- */
-export const updateHeadingStyle = async (
-  fill: string,
-  scenario?: ScenarioContext | null,
-): Promise<HeadingStyle> => {
+/** Saves the workbook's color for headers created from now on. Existing headers keep theirs. */
+export const updateHeadingStyle = async (fill: string): Promise<HeadingStyle> => {
   if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
   const normalized = normalizeHeadingFill(fill);
   if (!normalized) throw new ExcelServiceError("Invalid header color.");
@@ -2079,12 +2098,81 @@ export const updateHeadingStyle = async (
   return Excel.run(async (context) => {
     saveHeadingStyle(context, style);
     await context.sync();
-    if (scenario) {
-      for (const testTypeId of TEST_TYPE_IDS) {
-        await runReflow(context, { scenario, testTypeId });
+    return style;
+  }).catch((error: unknown) => {
+    throw new ExcelServiceError(toMessage(error));
+  });
+};
+
+/**
+ * Recolors the add-in's headers inside the current Excel selection. Other selected cells are
+ * never touched. Returns how many headers changed.
+ */
+export const applyHeadingColorToSelection = async (
+  scenario: ScenarioContext,
+  fill: string,
+): Promise<number> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  const normalized = normalizeHeadingFill(fill);
+  if (!normalized) throw new ExcelServiceError("Invalid header color.");
+  return Excel.run(async (context) => {
+    const selection = context.workbook.getSelectedRange();
+    const selectionSheet = selection.worksheet;
+    selection.load("rowIndex,columnIndex,rowCount,columnCount");
+    selectionSheet.load("name");
+    const sheet = context.workbook.worksheets.getItem(scenario.worksheetName);
+    const shapes = sheet.shapes;
+    shapes.load("items/name,items/altTextDescription");
+    const headerStore = await loadHeaderOnlyStore(context);
+    await context.sync();
+    if (selectionSheet.name !== scenario.worksheetName) {
+      throw new ExcelServiceError("Select header cells on this scenario sheet first.");
+    }
+    const inSelection = (address: string): boolean => {
+      const cell = parseCellAddress(address);
+      return Boolean(cell &&
+        cell.rowIndex >= selection.rowIndex && cell.rowIndex < selection.rowIndex + selection.rowCount &&
+        cell.columnIndex >= selection.columnIndex && cell.columnIndex < selection.columnIndex + selection.columnCount);
+    };
+    const targetScenarioKey = scenarioKey(scenario.scenarioId);
+    const owners = new Map<string, Array<{ shape: Excel.Shape; metadata: ManagedShapeMetadata }>>();
+    for (const shape of shapes.items) {
+      const parsed = parseImageShapeName(shape.name);
+      if (parsed?.scenarioKey !== targetScenarioKey) continue;
+      const metadata = parseManagedMetadata(shape.altTextDescription ?? "", parsed.moduleId);
+      const heading = metadata.heading;
+      if (!heading || !inSelection(heading.address)) continue;
+      owners.set(heading.address, [...(owners.get(heading.address) ?? []), { shape, metadata }]);
+    }
+    for (const entry of headerEntriesFor(headerStore, scenario)) {
+      if (entry.address && inSelection(entry.address)) {
+        if (!owners.has(entry.address)) owners.set(entry.address, []);
       }
     }
-    return style;
+    if (owners.size === 0) {
+      throw new ExcelServiceError("No add-in headers are in the selection. Select the gray header cells first.");
+    }
+    const cells = [...owners.keys()].map((address) => {
+      const cell = sheet.getRange(address);
+      cell.load("values,format/fill/color");
+      return { address, cell };
+    });
+    await context.sync();
+    let changed = 0;
+    for (const { address, cell } of cells) {
+      // Only recolor cells that still hold the add-in header (or the tester's edit of it).
+      if (!cellHasContent(cell)) continue;
+      formatHeadingCell(cell, { fill: normalized });
+      for (const { shape, metadata } of owners.get(address) ?? []) {
+        shape.altTextDescription = JSON.stringify({
+          ...metadata,
+          heading: { ...metadata.heading!, fill: normalized },
+        } satisfies ManagedShapeMetadata);
+      }
+      changed += 1;
+    }
+    await context.sync();
+    return changed;
   }).catch((error: unknown) => {
     throw new ExcelServiceError(toMessage(error));
   });

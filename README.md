@@ -126,7 +126,15 @@ Managed placement treats values and formulas as user-owned content, including fo
 
 Arrange Evidence marks converted sections as **Converted**. Conversion itself changes nothing on the sheet. On the next insert, remove, arrange, or re-align, converted pictures join the flow: they keep their size, snap under their adopted header, and move with it. Headerless Statement Duplicate and MCD groups move pictures only. User-owned cells, formulas, and unmanaged shapes remain fixed. Interrupted arrangements resume from workbook metadata.
 
-Test Type, Status, and each profile's last Evidence Type, Generic Side, and Header are stored in Excel workbook settings. A workbook without saved choices defaults to `General` and `PASS/FAIL` Status. Changing Test Type restores that profile's choices while keeping pending screenshot and Status. Scenario refresh preserves Evidence Type, Side, and Header; recognized worksheet Status takes precedence. General and SOA evidence are isolated: one profile does not reflow or remove another profile's images.
+Test Type, Status, and each profile's last Evidence Type, Generic Side, and Header are stored in Excel workbook settings. A workbook without saved choices defaults to `General` and `PASS/FAIL` Status. Changing Test Type restores that profile's choices while keeping pending screenshot and Status. Scenario refresh preserves Evidence Type, Side, and Header; recognized worksheet Status takes precedence.
+
+### One layout per sheet
+
+Test Type only filters the Evidence Type dropdown. All evidence on a scenario sheet, whichever test type inserted it, shares one layout: Arrange Evidence lists every group, Insert and Re-align flow the whole sheet, and Remove Last Inserted removes the newest item on the sheet. Older workbooks that stored separate General and SOA orders are merged (SOA first) the first time the sheet is touched, so one block may shift once.
+
+### Header colors
+
+**New header color** (Excel-style picker: theme grid, standard colors, recent colors, No Fill, More Colors) is saved per workbook and only applies to headers created from then on. Every existing header keeps its own color when it moves, including colors set with Excel's own Fill Color. To recolor existing headers, select them in Excel and choose **Apply to selected headers** in the picker; only add-in headers in the selection change. Header text switches to white on dark fills.
 
 ### Test Scenario discovery
 

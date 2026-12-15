@@ -15,6 +15,7 @@ import {
   readEvidenceArrangement,
   readHeadingStyle,
   updateHeadingStyle,
+  applyHeadingColorToSelection,
   insertHeaderOnly,
   removeLastInsertedEvidence,
   resetEvidenceArrangement,
@@ -500,17 +501,25 @@ export default function App() {
     const previous = headingFill;
     if (!beginWorkbookOperation()) return;
     setHeadingFill(fill);
-    setMessage({ kind: "info", text: "Updating header color…" });
     try {
-      await updateHeadingStyle(fill, scenario);
-      setMessage({
-        kind: "success",
-        text: scenario
-          ? "Header color updated on this sheet. Other sheets update on their next change or Re-align."
-          : "Header color saved for this workbook.",
-      });
+      await updateHeadingStyle(fill);
+      setMessage({ kind: "success", text: "New headers will use this color. Existing headers keep theirs." });
     } catch (error) {
       setHeadingFill(previous);
+      setMessage({ kind: "error", text: errorMessage(error) });
+    } finally {
+      finishWorkbookOperation();
+    }
+  };
+
+  const handleApplyColorToSelection = async () => {
+    const scenarioIntent = scenario;
+    if (!scenarioIntent || !beginWorkbookOperation()) return;
+    setMessage({ kind: "info", text: "Recoloring selected headers…" });
+    try {
+      const count = await applyHeadingColorToSelection(scenarioIntent, headingFill);
+      setMessage({ kind: "success", text: `Recolored ${count} header${count === 1 ? "" : "s"}.` });
+    } catch (error) {
       setMessage({ kind: "error", text: errorMessage(error) });
     } finally {
       finishWorkbookOperation();
@@ -859,11 +868,12 @@ export default function App() {
       <section className="panel capture-panel" aria-labelledby="capture-heading">
         <h2 id="capture-heading"><AppIcon name="image" />Screenshot to Insert</h2>
         <div className="field header-color-field">
-          <span>Header color</span>
+          <span>New header color</span>
           <HeaderColorPicker
             value={headingFill}
             disabled={busy}
             onChange={(fill) => void handleHeadingFillChange(fill)}
+            onApplyToSelection={scenario ? () => void handleApplyColorToSelection() : undefined}
           />
         </div>
         <label className="field">

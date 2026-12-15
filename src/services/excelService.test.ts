@@ -4,6 +4,7 @@ import {
   applyEvidenceArrangement,
   insertHeaderOnly,
   updateHeadingStyle,
+  applyHeadingColorToSelection,
   convertExistingEvidence,
   insertEvidence,
   inferExistingHeaderModule,
@@ -237,13 +238,21 @@ const createHost = () => {
     })),
     add: vi.fn((key: string, value: unknown) => settingsValues.set(key, value)),
   };
+  const selection = {
+    rowIndex: 0,
+    columnIndex: 0,
+    rowCount: 1,
+    columnCount: 1,
+    load: vi.fn(),
+    worksheet: { name: "TS4.1.1", load: vi.fn() },
+  };
   const context = {
-    workbook: { worksheets: { getItem: vi.fn(() => sheet) }, settings },
+    workbook: { worksheets: { getItem: vi.fn(() => sheet) }, settings, getSelectedRange: vi.fn(() => selection) },
     sync: vi.fn(async () => undefined),
   };
   vi.stubGlobal("Office", {});
   vi.stubGlobal("Excel", { run: (callback: (value: typeof context) => unknown) => callback(context) });
-  return { items, legacyShape, statusRange, semanticStatusRange, headingCells, addTextBox: shapes.addTextBox, sheet, usedRange, settingsValues, rowHeights };
+  return { items, legacyShape, statusRange, semanticStatusRange, headingCells, addTextBox: shapes.addTextBox, sheet, usedRange, settingsValues, rowHeights, selection };
 };
 
 describe("Excel evidence service", () => {
@@ -719,7 +728,7 @@ describe("Excel evidence service", () => {
     expect(left.delete).not.toHaveBeenCalled();
   });
 
-  it("stores General Generic screenshots separately from SOA", async () => {
+  it("shares one sheet layout between General and SOA evidence", async () => {
     const host = createHost();
     const soaName = await insertEvidence({
       scenario,
@@ -743,10 +752,42 @@ describe("Excel evidence service", () => {
     expect(JSON.parse(generalShape.altTextDescription ?? "{}").testTypeId).toBe("GENERAL");
     expect(soaShape.top).toBe(soaTop);
     expect(JSON.parse(soaShape.altTextDescription ?? "{}").testTypeId).toBe("SOA");
+    // One flow: the General group continues directly below the SOA group.
+    expect(generalShape.top).toBeGreaterThan(soaShape.top + soaShape.height);
 
-    await expect(removeLastInsertedEvidence(scenario, "SOA")).resolves.toBe(soaName);
-    expect(soaShape.delete).toHaveBeenCalledOnce();
-    expect(generalShape.delete).not.toHaveBeenCalled();
+    for (const testTypeId of ["GENERAL", "SOA"] as const) {
+      const arrangement = await readEvidenceArrangement(scenario, testTypeId);
+      expect(arrangement.groups.map((group) => group.label)).toEqual(["SOA", "General"]);
+    }
+
+    // Remove Last Inserted works on the sheet, whichever test type is selected.
+    await expect(removeLastInsertedEvidence(scenario, "SOA")).resolves.toBe(generalName);
+    expect(generalShape.delete).toHaveBeenCalledOnce();
+    expect(soaShape.delete).not.toHaveBeenCalled();
+  });
+
+  it("merges legacy per-test-type orders into one sheet order", async () => {
+    const host = createHost();
+    const generalName = await insertEvidence({ scenario, testTypeId: "GENERAL", moduleId: "GENERIC_SCREENSHOT", image, caption: "Login" });
+    const pdfName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "PDF_PAPER", image, caption: "" });
+    const groups = await readEvidenceArrangement(scenario, "SOA");
+    const pdfKey = groups.groups.find((group) => group.label === "PDF")!.key;
+    const loginKey = groups.groups.find((group) => group.label === "Login")!.key;
+    host.settingsValues.set(EVIDENCE_GROUP_ORDERS_KEY, {
+      version: 1,
+      entries: [
+        { worksheetName: scenario.worksheetName, scenarioId: scenario.scenarioId, testTypeId: "SOA", order: [pdfKey] },
+        { worksheetName: scenario.worksheetName, scenarioId: scenario.scenarioId, testTypeId: "GENERAL", order: [loginKey] },
+      ],
+    });
+
+    const arranged = await readEvidenceArrangement(scenario, "GENERAL");
+    expect(arranged.groups.map((group) => group.label)).toEqual(["PDF", "Login"]);
+    await applyEvidenceArrangement(scenario, "GENERAL", [pdfKey, loginKey]);
+    const stored = host.settingsValues.get(EVIDENCE_GROUP_ORDERS_KEY) as { entries: Array<{ testTypeId: string }> };
+    expect(stored.entries.map((entry) => entry.testTypeId)).toEqual(["ALL"]);
+    expect(host.items.find((shape) => shape.name === pdfName)!.top)
+      .toBeLessThan(host.items.find((shape) => shape.name === generalName)!.top);
   });
 
   it("rejects SOA-only evidence under General", async () => {
@@ -1724,7 +1765,7 @@ describe("Excel evidence service", () => {
     vi.useRealTimers();
   });
 
-  it("recolors managed headers and uses the workbook color for new ones", async () => {
+  it("uses the new header color only for new headers and keeps each header's color when it moves", async () => {
     const host = createHost();
     const pdfName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "PDF_PAPER", image, caption: "" });
     const pdf = host.items.find((shape) => shape.name === pdfName)!;
@@ -1732,9 +1773,8 @@ describe("Excel evidence service", () => {
     const cell = host.sheet.getRange(address) as { format: { fill: { color: string }; font: { color: string } } };
     expect(cell.format.fill.color).toBe("#D9D9D9");
 
-    await updateHeadingStyle("#002060", scenario);
-    expect(cell.format.fill.color).toBe("#002060");
-    expect(cell.format.font.color).toBe("#FFFFFF");
+    await updateHeadingStyle("#002060");
+    expect(cell.format.fill.color).toBe("#D9D9D9");
 
     const afpName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "AFP", image, caption: "" });
     const afp = host.items.find((shape) => shape.name === afpName)!;
@@ -1742,7 +1782,48 @@ describe("Excel evidence service", () => {
       format: { fill: { color: string } };
     };
     expect(afpCell.format.fill.color).toBe("#002060");
-    await expect(updateHeadingStyle("not-a-color", scenario)).rejects.toThrow(/Invalid header color/);
+    expect(cell.format.fill.color).toBe("#D9D9D9");
+
+    // A header colored by hand in Excel keeps that color when a later insert moves it.
+    const genericName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "GENERIC_SCREENSHOT", image, caption: "Notes" });
+    const generic = host.items.find((shape) => shape.name === genericName)!;
+    const notesCell = host.sheet.getRange(JSON.parse(generic.altTextDescription ?? "{}").heading.address) as {
+      format: { fill: { color: string } };
+    };
+    notesCell.format.fill.color = "#FFC000";
+    await applyEvidenceArrangement(scenario, "SOA", (await readEvidenceArrangement(scenario, "SOA")).groups
+      .map((group) => group.key)
+      .reverse());
+    const movedNotes = host.sheet.getRange(JSON.parse(generic.altTextDescription ?? "{}").heading.address) as {
+      format: { fill: { color: string } };
+    };
+    expect(movedNotes).not.toBe(notesCell);
+    expect(movedNotes.format.fill.color).toBe("#FFC000");
+    await expect(updateHeadingStyle("not-a-color")).rejects.toThrow(/Invalid header color/);
+  });
+
+  it("recolors only add-in headers inside the Excel selection", async () => {
+    const host = createHost();
+    const pdfName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "PDF_PAPER", image, caption: "" });
+    const afpName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "AFP", image, caption: "" });
+    const pdfAddress = JSON.parse(host.items.find((shape) => shape.name === pdfName)!.altTextDescription ?? "{}").heading.address as string;
+    const afpAddress = JSON.parse(host.items.find((shape) => shape.name === afpName)!.altTextDescription ?? "{}").heading.address as string;
+    const row = Number(pdfAddress.slice(1)) - 1;
+    const userCell = host.sheet.getRangeByIndexes(row, 2) as { values: string[][]; format: { fill: { color: string } } };
+    userCell.format.fill.color = "#123456";
+    host.selection.rowIndex = row;
+    host.selection.columnIndex = 0;
+    host.selection.rowCount = 1;
+    host.selection.columnCount = 4; // A:D only: PDF header, not AFP in F.
+
+    await expect(applyHeadingColorToSelection(scenario, "#00B050")).resolves.toBe(1);
+    expect((host.sheet.getRange(pdfAddress) as { format: { fill: { color: string } } }).format.fill.color).toBe("#00B050");
+    expect((host.sheet.getRange(afpAddress) as { format: { fill: { color: string } } }).format.fill.color).toBe("#D9D9D9");
+    expect(userCell.format.fill.color).toBe("#123456");
+    expect(JSON.parse(host.items.find((shape) => shape.name === pdfName)!.altTextDescription ?? "{}").heading.fill).toBe("#00B050");
+
+    host.selection.rowIndex = row + 200;
+    await expect(applyHeadingColorToSelection(scenario, "#00B050")).rejects.toThrow(/No add-in headers/);
   });
 
   it("escapes dynamic heading text before writing to Excel", () => {

@@ -14,7 +14,13 @@ export interface EvidenceArrangementScope {
   testTypeId: TestTypeId;
 }
 
-interface StoredGroupOrder extends EvidenceArrangementScope {
+/** "ALL" marks the shared, sheet-wide order used since General and SOA share one layout. */
+export const SHEET_SCOPE = "ALL" as const;
+
+interface StoredGroupOrder {
+  worksheetName: string;
+  scenarioId: string;
+  testTypeId: TestTypeId | typeof SHEET_SCOPE;
   order: string[];
 }
 
@@ -63,7 +69,7 @@ const parseStore = (value: unknown): GroupOrderStore => {
     if (
       !validScopeText(entry.worksheetName) ||
       !validScopeText(entry.scenarioId) ||
-      !isTestTypeId(entry.testTypeId) ||
+      !(isTestTypeId(entry.testTypeId) || entry.testTypeId === SHEET_SCOPE) ||
       !order
     ) continue;
     entries.push({
@@ -76,7 +82,10 @@ const parseStore = (value: unknown): GroupOrderStore => {
   return { version: GROUP_ORDERS_VERSION, entries };
 };
 
-const sameScope = (entry: EvidenceArrangementScope, scope: EvidenceArrangementScope): boolean =>
+const sameScope = (
+  entry: Pick<StoredGroupOrder, "worksheetName" | "scenarioId" | "testTypeId">,
+  scope: Pick<StoredGroupOrder, "worksheetName" | "scenarioId" | "testTypeId">,
+): boolean =>
   entry.worksheetName === scope.worksheetName &&
   entry.scenarioId === scope.scenarioId &&
   entry.testTypeId === scope.testTypeId;
@@ -114,6 +123,54 @@ export const saveGroupOrder = (
   const normalized = order === null ? null : normalizeGroupOrder(order);
   if (order !== null && !normalized) throw new Error("Invalid evidence arrangement.");
   if (normalized?.length) entries.push({ ...scope, order: normalized });
+  context.workbook.settings.add(EVIDENCE_GROUP_ORDERS_KEY, {
+    version: GROUP_ORDERS_VERSION,
+    entries: entries.slice(-MAX_ENTRIES),
+  } satisfies GroupOrderStore);
+};
+
+const sameSheet = (entry: StoredGroupOrder, scenario: Pick<ScenarioContext, "worksheetName" | "scenarioId">): boolean =>
+  entry.worksheetName === scenario.worksheetName && entry.scenarioId === scenario.scenarioId;
+
+/**
+ * Loads the sheet-wide group order. Older workbooks stored one order per test type; those are
+ * merged (SOA first, then General) the first time the shared order is read.
+ */
+export const loadSheetGroupOrder = async (
+  context: Excel.RequestContext,
+  scenario: Pick<ScenarioContext, "worksheetName" | "scenarioId">,
+): Promise<{ store: GroupOrderStore; order: string[] }> => {
+  const setting = context.workbook.settings.getItemOrNullObject(EVIDENCE_GROUP_ORDERS_KEY);
+  setting.load("value");
+  await context.sync();
+  const store = setting.isNullObject ? emptyStore() : parseStore(setting.value);
+  const entries = store.entries.filter((entry) => sameSheet(entry, scenario));
+  const shared = entries.find((entry) => entry.testTypeId === SHEET_SCOPE);
+  if (shared) return { store, order: shared.order };
+  const merged = normalizeGroupOrder([
+    ...(entries.find((entry) => entry.testTypeId === "SOA")?.order ?? []),
+    ...(entries.find((entry) => entry.testTypeId === "GENERAL")?.order ?? []),
+  ]) ?? [];
+  return { store, order: merged };
+};
+
+export const saveSheetGroupOrder = (
+  context: Excel.RequestContext,
+  store: GroupOrderStore,
+  scenario: Pick<ScenarioContext, "worksheetName" | "scenarioId">,
+  order: readonly string[] | null,
+): void => {
+  const entries = store.entries.filter((entry) => !sameSheet(entry, scenario));
+  const normalized = order === null ? null : normalizeGroupOrder(order);
+  if (order !== null && !normalized) throw new Error("Invalid evidence arrangement.");
+  if (normalized?.length) {
+    entries.push({
+      worksheetName: scenario.worksheetName,
+      scenarioId: scenario.scenarioId,
+      testTypeId: SHEET_SCOPE,
+      order: normalized,
+    });
+  }
   context.workbook.settings.add(EVIDENCE_GROUP_ORDERS_KEY, {
     version: GROUP_ORDERS_VERSION,
     entries: entries.slice(-MAX_ENTRIES),

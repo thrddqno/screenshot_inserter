@@ -428,7 +428,6 @@ input[type="text"]:focus, select:focus {
 }
 .color-menu-item:hover { background: #f3f2f1; }
 .color-menu-item-icon { color: #605e5c; width: 16px; }
-.color-menu-native { height: 0; opacity: 0; pointer-events: none; position: absolute; right: 0; top: 100%; width: 0; }
 .color-wheel {
   background: conic-gradient(#ff0000, #ffc000, #ffff00, #00b050, #00b0f0, #0070c0, #7030a0, #ff0000);
   border-radius: 50%;
@@ -436,3 +435,44 @@ input[type="text"]:focus, select:focus {
   height: 14px;
   width: 14px !important;
 }
+.color-chip { border: 1px solid #8a8886; display: inline-block; height: 14px; width: 14px !important; }
+.color-chip.is-none, .color-picker-bar.is-none { background: linear-gradient(to top right, #fff 45%, #d13438 50%, #fff 55%); }
+.color-menu-note { color: #605e5c; font-size: 11px; line-height: 1.35; margin: 6px 2px 2px; }
+.more-colors { display: grid; gap: 8px; }
+.more-colors .color-menu-title { margin-bottom: 0; }
+.sv-square {
+  background-image: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent);
+  border: 1px solid #c8c6c4;
+  border-radius: 4px;
+  cursor: crosshair;
+  height: 120px;
+  position: relative;
+  touch-action: none;
+}
+.sv-thumb, .hue-thumb {
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+  height: 12px;
+  pointer-events: none;
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 12px;
+}
+.hue-bar {
+  background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  border: 1px solid #c8c6c4;
+  border-radius: 4px;
+  cursor: ew-resize;
+  height: 12px;
+  position: relative;
+  touch-action: none;
+}
+.hue-thumb { top: 50%; }
+.more-colors-row { align-items: center; display: flex; gap: 8px; }
+.more-colors-preview { border: 1px solid #8a8886; border-radius: 4px; flex: 0 0 auto; height: 30px; width: 30px; }
+.more-colors-hex { align-items: center; display: flex; flex: 1 1 auto; font-size: 12px; gap: 6px; min-width: 0; }
+.more-colors-hex input { flex: 1 1 auto; font-family: ui-monospace, monospace; min-width: 0; text-transform: uppercase; }
+.more-colors-hex input[aria-invalid="true"] { border-color: #d13438; }
+.more-colors-error { color: #a4262c; font-size: 11px; margin: -2px 0 0; }
+.more-colors-actions { display: flex; gap: 8px; justify-content: flex-end; }

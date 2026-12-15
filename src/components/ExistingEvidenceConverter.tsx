@@ -277,7 +277,14 @@ export default function ExistingEvidenceConverter({
                   </li>
                 ))}
               </ul>
-            ) : <p className="empty-arranger">No pictures were found below this header before the next header.</p>
+            ) : scan?.managedCount
+              ? (
+                <p className="empty-arranger">
+                  Already managed: {scan.managedCount} screenshot{scan.managedCount === 1 ? "" : "s"} under this header.
+                  Nothing left to convert.
+                </p>
+              )
+              : <p className="empty-arranger">No pictures were found below this header before the next header.</p>
           ) : <p className="converter-note">The next screenshot you insert will use this worksheet header and convert it to managed formatting.</p>}
         </section>
       ) : null}

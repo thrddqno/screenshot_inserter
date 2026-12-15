@@ -96,6 +96,8 @@ export interface ExistingEvidencePictureCandidate extends WorkbookPictureReferen
 export interface ExistingEvidenceScan {
   header: ExistingHeaderReference;
   pictures: ExistingEvidencePictureCandidate[];
+  /** Pictures under this header that the add-in already manages. */
+  managedCount?: number;
 }
 
 export interface ConvertedExistingPicture {
