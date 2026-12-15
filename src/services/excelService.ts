@@ -1395,7 +1395,6 @@ const runReflow = async (
       side: item.metadata.side,
       genericGroupId: item.metadata.genericGroupId,
       genericGroupHeader: item.metadata.genericGroupHeader,
-      preserveSize: Boolean(item.metadata.conversionId),
     });
   }
   if (removedHeader) headerEntries = headerEntries.filter((entry) => entry !== removedHeader);

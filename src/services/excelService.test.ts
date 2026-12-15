@@ -347,9 +347,12 @@ describe("Excel evidence service", () => {
       .resolves.toBe("EV__TS4_1_1__PDF_PAPER__002");
     expect(second.delete).toHaveBeenCalledOnce();
     expect(first.delete).not.toHaveBeenCalled();
-    // Remaining converted picture snaps directly under its adopted header row (A5 -> row 6).
+    // Remaining converted picture snaps under its adopted header row (A5 -> row 6) and is
+    // resized to the A:D slot width like any other evidence, keeping its aspect ratio.
     expect(first.top).toBe(75);
-    expect(first.width).toBe(original[0].width);
+    expect(first.left).toBe(0);
+    expect(first.width).toBe(400);
+    expect(first.height).toBeCloseTo(original[0].height * (400 / original[0].width));
     expect(headerCell.values).toEqual([["PDF"]]);
     expect(headerCell.clear).not.toHaveBeenCalled();
   });
