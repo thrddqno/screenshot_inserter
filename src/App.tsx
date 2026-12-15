@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import EvidenceArranger from "./components/EvidenceArranger";
 import ExistingEvidenceConverter from "./components/ExistingEvidenceConverter";
+import HeaderColorPicker from "./components/HeaderColorPicker";
+import { DEFAULT_HEADING_STYLE } from "./services/headingStyle";
 import { EVIDENCE_MODULES } from "./config/evidenceModules";
 import { IMAGE_LIMITS } from "./config/layoutProfiles";
 import { AVAILABLE_TEST_TYPES, TEST_TYPE_PROFILES } from "./config/testTypeProfiles";
@@ -11,6 +13,8 @@ import {
   isOfficeHostAvailable,
   readCurrentScenario,
   readEvidenceArrangement,
+  readHeadingStyle,
+  updateHeadingStyle,
   insertHeaderOnly,
   removeLastInsertedEvidence,
   resetEvidenceArrangement,
@@ -92,6 +96,7 @@ export default function App() {
   } | null>(null);
   const [pictureSelectionArmed, setPictureSelectionArmed] = useState(false);
   const [status, setStatus] = useState<EvidenceStatus>("PASS/FAIL");
+  const [headingFill, setHeadingFill] = useState<string>(DEFAULT_HEADING_STYLE.fill);
   const [refreshing, setRefreshing] = useState(false);
   const [operationBusy, setOperationBusy] = useState(false);
   const [pasteBusy, setPasteBusy] = useState(false);
@@ -324,6 +329,12 @@ export default function App() {
         setGenericSide(restoredForm.genericSide);
         setCaption(restoredForm.header);
         setStatus(preferencesRef.current.status);
+        try {
+          const style = await readHeadingStyle();
+          if (!disposed) setHeadingFill(style.fill);
+        } catch {
+          // Default gray header stays selected.
+        }
         setPreferencesLoaded(true);
 
         try {
@@ -479,6 +490,27 @@ export default function App() {
       await insertHeaderOnly(scenarioIntent, testTypeId, text);
       setMessage({ kind: "success", text: `Added header "${text}". Screenshots with this Header will go under it.` });
     } catch (error) {
+      setMessage({ kind: "error", text: errorMessage(error) });
+    } finally {
+      finishWorkbookOperation();
+    }
+  };
+
+  const handleHeadingFillChange = async (fill: string) => {
+    const previous = headingFill;
+    if (!beginWorkbookOperation()) return;
+    setHeadingFill(fill);
+    setMessage({ kind: "info", text: "Updating header color…" });
+    try {
+      await updateHeadingStyle(fill, scenario);
+      setMessage({
+        kind: "success",
+        text: scenario
+          ? "Header color updated on this sheet. Other sheets update on their next change or Re-align."
+          : "Header color saved for this workbook.",
+      });
+    } catch (error) {
+      setHeadingFill(previous);
       setMessage({ kind: "error", text: errorMessage(error) });
     } finally {
       finishWorkbookOperation();
@@ -826,6 +858,14 @@ export default function App() {
 
       <section className="panel capture-panel" aria-labelledby="capture-heading">
         <h2 id="capture-heading"><AppIcon name="image" />Screenshot to Insert</h2>
+        <div className="field header-color-field">
+          <span>Header color</span>
+          <HeaderColorPicker
+            value={headingFill}
+            disabled={busy}
+            onChange={(fill) => void handleHeadingFillChange(fill)}
+          />
+        </div>
         <label className="field">
           <span>Evidence Type</span>
           <select

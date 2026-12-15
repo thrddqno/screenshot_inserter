@@ -370,3 +370,69 @@ input[type="text"]:focus, select:focus {
   .paste-zone.has-image img { max-height: 120px; }
   .selection-help { margin-top: 5px; }
 }
+
+/* Excel-style header color picker */
+.header-color-field { align-items: center; display: flex; justify-content: space-between; }
+.color-picker { position: relative; }
+.color-picker-trigger { gap: 4px; min-width: 56px; padding: 3px 8px; }
+.color-picker-icon { font-weight: 800; line-height: 1; position: relative; top: -2px; }
+.color-picker-bar {
+  border: 1px solid #8a8886;
+  bottom: 5px;
+  height: 4px;
+  left: 8px;
+  position: absolute;
+  width: 16px;
+}
+.color-picker-bar.is-none { background: linear-gradient(to top right, #fff 45%, #d13438 50%, #fff 55%); }
+.color-picker-caret { font-size: 10px; margin-left: 6px; }
+.color-menu {
+  background: #fff;
+  border: 1px solid #c8c6c4;
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  padding: 8px 10px 6px;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  width: 222px;
+  z-index: 20;
+}
+.color-menu-title { font-size: 12px; font-weight: 700; margin: 2px 0 6px; }
+.color-grid { display: grid; gap: 4px; grid-template-columns: repeat(10, 16px); margin-bottom: 8px; }
+.color-grid-base { margin-bottom: 6px; }
+.color-grid-shades { gap: 0 4px; }
+.color-swatch {
+  border: 1px solid #d2d0ce;
+  cursor: pointer;
+  height: 16px;
+  padding: 0;
+  width: 16px;
+}
+.color-grid-shades .color-swatch { border-color: transparent; }
+.color-swatch:hover, .color-swatch:focus-visible { outline: 2px solid #f2a33a; outline-offset: 0; z-index: 1; }
+.color-swatch.is-selected { outline: 2px solid #0f6cbd; outline-offset: 1px; z-index: 1; }
+.color-menu-divider { border-top: 1px solid #e1dfdd; margin: 4px -10px; }
+.color-menu-item {
+  align-items: center;
+  background: none;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  display: flex;
+  font-size: 12px;
+  gap: 8px;
+  padding: 6px 4px;
+  text-align: left;
+  width: 100%;
+}
+.color-menu-item:hover { background: #f3f2f1; }
+.color-menu-item-icon { color: #605e5c; width: 16px; }
+.color-menu-native { height: 0; opacity: 0; pointer-events: none; position: absolute; right: 0; top: 100%; width: 0; }
+.color-wheel {
+  background: conic-gradient(#ff0000, #ffc000, #ffff00, #00b050, #00b0f0, #0070c0, #7030a0, #ff0000);
+  border-radius: 50%;
+  display: inline-block;
+  height: 14px;
+  width: 14px !important;
+}

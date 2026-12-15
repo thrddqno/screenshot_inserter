@@ -3,6 +3,7 @@ import type { GenericSide, ModuleId, PendingImage, ScenarioContext } from "../ty
 import {
   applyEvidenceArrangement,
   insertHeaderOnly,
+  updateHeadingStyle,
   convertExistingEvidence,
   insertEvidence,
   inferExistingHeaderModule,
@@ -1721,6 +1722,27 @@ describe("Excel evidence service", () => {
     expect(handler).toHaveBeenCalledTimes(2);
     await watcher.stop();
     vi.useRealTimers();
+  });
+
+  it("recolors managed headers and uses the workbook color for new ones", async () => {
+    const host = createHost();
+    const pdfName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "PDF_PAPER", image, caption: "" });
+    const pdf = host.items.find((shape) => shape.name === pdfName)!;
+    const address = JSON.parse(pdf.altTextDescription ?? "{}").heading.address as string;
+    const cell = host.sheet.getRange(address) as { format: { fill: { color: string }; font: { color: string } } };
+    expect(cell.format.fill.color).toBe("#D9D9D9");
+
+    await updateHeadingStyle("#002060", scenario);
+    expect(cell.format.fill.color).toBe("#002060");
+    expect(cell.format.font.color).toBe("#FFFFFF");
+
+    const afpName = await insertEvidence({ scenario, testTypeId: "SOA", moduleId: "AFP", image, caption: "" });
+    const afp = host.items.find((shape) => shape.name === afpName)!;
+    const afpCell = host.sheet.getRange(JSON.parse(afp.altTextDescription ?? "{}").heading.address) as {
+      format: { fill: { color: string } };
+    };
+    expect(afpCell.format.fill.color).toBe("#002060");
+    await expect(updateHeadingStyle("not-a-color", scenario)).rejects.toThrow(/Invalid header color/);
   });
 
   it("escapes dynamic heading text before writing to Excel", () => {

@@ -15,6 +15,7 @@ import type {
   TestTypeId,
   WorkbookPictureReference,
 } from "../types/evidence";
+import { TEST_TYPE_IDS } from "../types/evidence";
 import { createPendingImage } from "./imageValidation";
 import { discoverScenario, findSummaryScenarioColumn, isSummaryWorksheet } from "./workbookDiscovery";
 import {
@@ -39,6 +40,13 @@ import {
   type FlowPlan,
   type PointBand,
 } from "./flowLayout";
+import {
+  formatHeadingCell,
+  loadHeadingStyle,
+  normalizeHeadingFill,
+  saveHeadingStyle,
+  type HeadingStyle,
+} from "./headingStyle";
 import {
   headerEntriesFor,
   headerOnlyGroupId,
@@ -997,9 +1005,7 @@ export const convertExistingEvidence = async ({
     }
     if (header) {
       const headerAnchor = sheet.getRangeByIndexes(header.rowIndex, header.columnIndex, 1, 1);
-      headerAnchor.format.fill.color = LAYOUT_CONFIG.headingFillColor;
-      headerAnchor.format.font.bold = true;
-      headerAnchor.format.font.color = LAYOUT_CONFIG.headingFontColor;
+      formatHeadingCell(headerAnchor, await loadHeadingStyle(context));
     }
 
     const targetNameByShapeId = new Map(plans.map(({ picture, name }) => [picture.shapeId, name]));
@@ -1254,8 +1260,9 @@ const cellHasContent = (cell: Excel.Range): boolean => {
   return (value !== "" && value != null) || (formula !== "" && formula != null);
 };
 
-const headingFingerprintMatches = (fill: unknown): boolean =>
-  typeof fill === "string" && fill.toUpperCase() === LAYOUT_CONFIG.headingFillColor.toUpperCase();
+const headingFingerprintMatches = (fill: unknown, style: HeadingStyle): boolean =>
+  typeof fill === "string" &&
+  [style.fill, LAYOUT_CONFIG.headingFillColor].some((candidate) => candidate.toUpperCase() === fill.toUpperCase());
 
 const runReflow = async (
   context: Excel.RequestContext,
@@ -1271,6 +1278,7 @@ const runReflow = async (
   const scope = arrangementScope(scenario, testTypeId);
   const { store: groupOrderStore, order: storedOrder } = await loadGroupOrder(context, scope);
   const headerStore = await loadHeaderOnlyStore(context);
+  const headingStyle = await loadHeadingStyle(context);
   const sourcePicture = request.insert?.sourceShape
     ? context.workbook.worksheets
         .getItem(request.insert.sourceShape.worksheetId)
@@ -1536,7 +1544,7 @@ const runReflow = async (
     const edited = probes.find(({ cell }, probeIndex) =>
       probeIndex === 0 &&
       cellHasContent(cell) &&
-      headingFingerprintMatches(cell.format?.fill?.color));
+      headingFingerprintMatches(cell.format?.fill?.color, headingStyle));
     const found = exact ?? edited;
     if (!found) return;
     const address = rowAddress(found.rowIndex, found.columnIndex);
@@ -1718,9 +1726,7 @@ const runReflow = async (
     const previous = oldHeadingByGroupModule.get(mapKey);
     const formula = previous ? previous.formula : toLiteralCellFormula(heading.text);
     cell.formulas = [[formula]];
-    cell.format.fill.color = LAYOUT_CONFIG.headingFillColor;
-    cell.format.font.bold = true;
-    cell.format.font.color = LAYOUT_CONFIG.headingFontColor;
+    formatHeadingCell(cell, headingStyle);
     headingByGroupModule.set(mapKey, {
       address,
       text: previous ? previous.displayText : heading.text,
@@ -2047,6 +2053,39 @@ export const removeLastInsertedEvidence = async (
     testTypeId,
     removeLatest: true,
   })).name).catch((error: unknown) => {
+    throw new ExcelServiceError(toMessage(error));
+  });
+};
+
+export const readHeadingStyle = async (): Promise<HeadingStyle> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  return Excel.run((context) => loadHeadingStyle(context)).catch((error: unknown) => {
+    throw new ExcelServiceError(toMessage(error));
+  });
+};
+
+/**
+ * Saves the workbook header color and recolors managed headers on the current scenario sheet
+ * (both test types). Other sheets pick it up on their next insert, remove, arrange or re-align.
+ */
+export const updateHeadingStyle = async (
+  fill: string,
+  scenario?: ScenarioContext | null,
+): Promise<HeadingStyle> => {
+  if (!isOfficeHostAvailable()) throw new ExcelServiceError("Excel host is unavailable.");
+  const normalized = normalizeHeadingFill(fill);
+  if (!normalized) throw new ExcelServiceError("Invalid header color.");
+  const style: HeadingStyle = { fill: normalized };
+  return Excel.run(async (context) => {
+    saveHeadingStyle(context, style);
+    await context.sync();
+    if (scenario) {
+      for (const testTypeId of TEST_TYPE_IDS) {
+        await runReflow(context, { scenario, testTypeId });
+      }
+    }
+    return style;
+  }).catch((error: unknown) => {
     throw new ExcelServiceError(toMessage(error));
   });
 };
